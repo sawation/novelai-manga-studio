@@ -1,0 +1,66 @@
+{
+  "name": "novelai-manga-studio",
+  "productName": "NovelAI Manga Studio",
+  "version": "0.2.18",
+  "packageManager": "pnpm@11.25.0",
+  "private": true,
+  "description": "本地日式漫画分镜工作室",
+  "author": "NovelAI Manga Studio contributors",
+  "type": "module",
+  "main": "desktop/main.cjs",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "typecheck": "vue-tsc --noEmit",
+    "build": "vue-tsc --noEmit && vite build",
+    "test": "vitest run",
+    "test:e2e": "playwright test",
+    "desktop": "electron .",
+    "build:windows": "pnpm build && electron-builder --win --x64",
+    "android:sync": "pnpm build && cap sync android",
+    "build:android": "pnpm android:sync && cd android && gradlew.bat assembleDebug"
+  },
+  "dependencies": {
+    "@capacitor/core": "^8.0.0",
+    "@phosphor-icons/vue": "^2.2.1",
+    "fast-png": "8.0.0",
+    "fflate": "^0.8.2",
+    "idb": "^8.0.2",
+    "pinia": "^3.0.3",
+    "vue": "^3.5.17",
+    "zod": "^4.1.0"
+  },
+  "devDependencies": {
+    "@capacitor/android": "^8.0.0",
+    "@capacitor/cli": "^8.0.0",
+    "@playwright/test": "^1.57.0",
+    "@types/node": "^24.0.0",
+    "@vitejs/plugin-vue": "^6.0.0",
+    "electron": "^40.0.0",
+    "electron-builder": "^26.0.12",
+    "typescript": "~5.9.3",
+    "vite": "^7.1.0",
+    "vitest": "^4.0.0",
+    "vue-tsc": "^3.1.0"
+  },
+  "build": {
+    "appId": "studio.manga.local",
+    "directories": {
+      "output": "release/windows-0.2.18"
+    },
+    "files": [
+      "dist/**/*",
+      "desktop/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "signAndEditExecutable": false,
+      "icon": "desktop/icon.png"
+    },
+    "nsis": {
+      "artifactName": "NovelAI-Manga-Studio-${version}-Windows-x64-Setup.${ext}"
+    }
+  }
+}
