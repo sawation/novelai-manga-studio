@@ -306,7 +306,7 @@ function applyScriptRevision() {
     modal.value = ''
     script.value = ''
     announce('已更新第 ' + result.changed.join('、') + ' 格'
-      + (result.redraw.length ? '，下次整页生图将重做第 ' + result.redraw.join('、') + ' 格' : ''))
+      + (result.redraw.length ? '，补本页候选图时将重做第 ' + result.redraw.join('、') + ' 格' : ''))
   } catch (problem) {
     const issue = problem instanceof ZodError ? problem.issues[0] : undefined
     fail(issue ? new Error('修订字段 ' + issue.path.join('.') + '：' + issue.message) : problem)

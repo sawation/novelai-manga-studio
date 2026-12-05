@@ -2,16 +2,20 @@
 
 面向日式漫画的本地编辑器。用同一套项目文件在 Windows 和 Android 之间继续编辑。项目和图片保存在设备上，生图以外的流程支持离线使用。
 
+这是独立社区项目，与 NovelAI 或 Anlatan 无隶属关系。
+
 ## 打开应用
 
-- Windows 10/11 x64。双击 `release/windows-0.2.9/NovelAI-Manga-Studio-0.2.9-Windows-x64-Setup.exe` 安装，或运行同目录下 `win-unpacked/NovelAI Manga Studio.exe`。安装包为本地构建，未进行代码签名。
-- Android 12+。安装包位于 `release/android/NovelAI-Manga-Studio-0.2.18-debug.apk`。从文件管理器安装 APK 时，MIUI 可能要求为当前文件管理器授权安装应用。Android 系统 WebView 需为 Chromium 105 或更高版本。
+从 [GitHub Releases](https://github.com/sawation/novelai-manga-studio/releases) 下载。首次打开后创建项目并选择「传统六格」，就能离线预览、编辑和导出。
+
+- **Windows 10/11 x64**。运行 `NovelAI-Manga-Studio-0.2.19-Windows-x64-Setup.exe`。安装包未做代码签名。
+- **Android 12+**。下载 `NovelAI-Manga-Studio-0.2.19-Android.apk`。系统 WebView 需为 Chromium 105 或更高版本。安装 APK 时，Android 可能要求允许当前文件管理器安装应用。之前装过本机的 Debug APK，请先在应用内导出项目 ZIP，再卸载旧版、安装新版并导入，因为两者的签名不同。
 
 ## 操作
 
 1. 创建项目并选择「传统六格」。拖动格内可移动整格，拖动角点可改变轮廓，边中点可调整宽高。右键或触屏长按打开对象菜单。桌面用 Shift 点击多选、Ctrl+滚轮缩放、空格拖动画布。手机双指缩放和平移。
 2. 在「人物与场景」维护常用设定。选中分镜，在「分镜」中关联人物并设定镜头，在「图片」中导入或调整裁切。用于破格的人物图可导入带透明通道的 PNG，启用「破格显示图片」并调整图层。
-3. 「生图」使用 NovelAI，在设置中保存 Persistent API Token。整页按读序逐张提交，每格默认两张，重新运行可补齐缺图。默认「仅按 Opus 条件发送」，在每次请求前检查额度。高分辨率、高步数或图生图可取消该选项后确认生成。局部重绘在独立窗口逐次确认。实际扣费由 NovelAI 结算。项目画风单独设置，英文正文和人物可在分镜中编辑，再选择「重新生成当前格」。
+3. 「生图 → 生成整页离线预览」可一次填充 Mock 占位图，无需账户或联网。使用真实生图时，在设置中保存自己的 NovelAI Persistent API Token。点击「补本页下一张」会按读序选出一张待补候选，然后点「确认生成」提交。默认按每格两张计算待补数量，每次确认只提交一张。选中画格也可单独生成，局部重绘在独立窗口逐次确认。默认「仅按 Opus 条件发送」，实际费用由 NovelAI 结算。 [NovelAI API 使用说明](https://image.novelai.net/docs/index.html)
 4. 单页分镜脚本默认导入彩色、无气泡的竖排对白。同名角色沿用已有颜色。旧项目仍可编辑原有气泡。文字可调整位置、颜色、字号与字体，中日文字使用设备字体。
 5. 「导出」支持当前页 PNG、所有页面 PNG ZIP 和含原始图片的项目 ZIP。用项目 ZIP 跨设备迁移。编辑图层、历史候选和引用图片会进入备份，Token 单独存于系统保护的凭据位置。
 
@@ -68,7 +72,7 @@ Gradle 输出在 `android/app/build/outputs/apk/debug/app-debug.apk`。可用 An
 
 ## 云端接续开发
 
-将源码放到 GitHub 私有仓库后，在 ChatGPT 的 Codex Cloud 创建环境并关联该仓库。环境可使用 Node.js 22 或 24，准备依赖和验证源码的命令如下。
+在 Codex Cloud 中检出本仓库后，可使用 Node.js 22 或 24 准备依赖并验证源码。
 
 ```sh
 npm install -g pnpm@11.25.0
@@ -120,12 +124,11 @@ pnpm build
 
 位置和朝向尽量集中写在 `space`。分镜正文保留故事内容，程序只替换角色词里明确独立的定位、朝向、姿势和层级标签。检查器提示重复 ID、越界、同层过近、关系冲突和失效引用。可从「提取当前页给 AI」取回编辑后的空间数据。旧脚本的 `cast.at` 自动显示为屏幕点位，首次编辑时保存为新格式。
 
-## 0.1.0 验证记录
+## 反馈与许可
 
-- TypeScript 类型检查及生产构建通过。9 项 Vitest 测试和 3 项 Playwright 交互测试通过，覆盖桌面编辑、手机触屏、竖排台词、PNG 像素、离线 Mock、本地图片导入、项目重开与备份恢复。
-- Windows x64 打包程序已启动测试。验证本地项目编辑和重开、Mock 候选、原生 ZIP 写入、Token 加密及清除，并通过原生 HTTP 收到无效凭据 401。
-- Android Debug APK 已构建并通过签名、最低 API 31 与打包资产检查。构建时 ADB 未连接设备，小米 11／MIUI 13 真机安装及运行尚待验证。
-- 使用有效 Token 的 NovelAI V5 成功生图及线上图片响应尚待实测。测试期间未调用生图接口。
+如果遇到问题，可在 [GitHub Issues](https://github.com/sawation/novelai-manga-studio/issues) 提交应用版本、操作系统和复现步骤。请先从截图或附件中移除个人凭据和私人项目内容。
+
+项目采用 [MIT 许可证](LICENSE)。第三方依赖和随附资源以各自的许可证为准。
 
 ## 实现范围
 

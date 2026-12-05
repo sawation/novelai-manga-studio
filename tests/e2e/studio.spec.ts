@@ -21,7 +21,21 @@ async function exportAs(page: Page, type: 'page' | 'pages' | 'project') {
   return downloaded
 }
 
-test('imports a page, submits two ordered candidates per panel, resumes failure, and exports the chosen page', async ({ page }) => {
+test('fills a page with offline Mock candidates without a native bridge', async ({ page }) => {
+  await create(page)
+  await expect(panels(page)).toHaveCount(6)
+  await selectFirst(page)
+  const inspector = page.getByRole('complementary', { name: '编辑属性' })
+  await inspector.getByRole('button', { name: '生图', exact: true }).click()
+  const preview = inspector.getByRole('button', { name: '生成整页离线预览' })
+  await preview.click()
+  await expect(page.getByText('已保存 12 张离线预览', { exact: true })).toBeVisible()
+  await expect(inspector.getByRole('button', { name: '导出整页 PNG' })).toBeEnabled()
+  await expect(inspector.getByRole('button', { name: '使用候选 2' })).toBeVisible()
+  await expect(preview).toBeDisabled()
+})
+
+test('confirms one request at a time, resumes in reading order after failure, and exports the chosen page', async ({ page }) => {
   await page.addInitScript(() => {
     const requests: { input: string; action: string; parameters: {
       n_samples: number; width: number; height: number; steps: number; scale: number; sampler: string;
@@ -90,14 +104,28 @@ test('imports a page, submits two ordered candidates per panel, resumes failure,
   await inspector.getByLabel('步数').blur()
   await page.getByRole('button', { name: '应用到本页' }).click()
   await page.getByRole('button', { name: '本页采用推荐设置' }).click()
-  await page.getByRole('button', { name: '生成整页', exact: true }).click()
-  await expect(inspector.getByText(/生成 2 格、4 张。预计 0–\d+ Anlas/)).toBeVisible()
-  await page.getByRole('button', { name: '确认生成', exact: true }).click()
-  await expect(page.getByRole('alert')).toContainText('本轮已保存 2 张')
+  const nextImage = inspector.getByRole('button', { name: '补本页下一张', exact: true })
+  const confirmImage = inspector.getByRole('button', { name: '确认生成', exact: true })
+  const requestCount = () => page.evaluate(() => (window as Window & { testGeneration?: { requests: unknown[] } }).testGeneration?.requests.length)
+  async function prepareImage(previousRequests: number, panel: number) {
+    await nextImage.click()
+    await expect(inspector.getByText(new RegExp('生成第 ' + panel + ' 格的 1 张图'))).toBeVisible()
+    expect(await requestCount()).toBe(previousRequests)
+  }
+  for (const [previousRequests, panel] of [[0, 1], [1, 1], [2, 2]] as const) {
+    await prepareImage(previousRequests, panel)
+    await confirmImage.click()
+    await expect.poll(requestCount).toBe(previousRequests + 1)
+  }
+  await expect(page.getByRole('alert')).toContainText('本轮已保存 0 张')
   await expect(page.getByRole('button', { name: '使用候选 1' })).toHaveAttribute('aria-pressed', 'true')
   await page.getByRole('button', { name: '使用候选 2' }).click()
-  await page.getByRole('button', { name: '生成整页', exact: true }).click()
-  await page.getByRole('button', { name: '确认生成', exact: true }).click()
+  for (const previousRequests of [3, 4]) {
+    await prepareImage(previousRequests, 2)
+    await confirmImage.click()
+    await expect.poll(requestCount).toBe(previousRequests + 1)
+  }
+  await expect(nextImage).toBeDisabled()
   await expect(page.getByRole('button', { name: '导出整页 PNG' })).toBeEnabled()
   await expect(page.getByRole('button', { name: '使用候选 2' })).toHaveAttribute('aria-pressed', 'true')
   await page.getByRole('button', { name: '导出整页 PNG' }).click()
@@ -123,8 +151,11 @@ test('imports a page, submits two ordered candidates per panel, resumes failure,
   await inspector.getByLabel('当前格英文生图正文').fill('The student steps back on the bridge.')
   await inspector.getByLabel('当前格英文生图正文').blur()
   await inspector.getByRole('button', { name: '生图', exact: true }).click()
-  await inspector.getByRole('button', { name: '重新生成当前格' }).click()
-  await inspector.getByRole('button', { name: '确认生成', exact: true }).click()
+  for (const candidate of [3, 4]) {
+    await inspector.getByRole('button', { name: '重新生成当前格' }).click()
+    await confirmImage.click()
+    await expect(inspector.getByRole('button', { name: '使用候选 ' + candidate })).toBeVisible()
+  }
   await expect(inspector.getByRole('button', { name: '使用候选 4' })).toBeVisible()
   const lastInput = () => page.evaluate(() => (window as typeof window & {
     testGeneration: { requests: { input: string }[] }
@@ -135,8 +166,11 @@ test('imports a page, submits two ordered candidates per panel, resumes failure,
   await inspector.getByRole('button', { name: '图生图当前格' }).click()
   await expect(page.getByRole('alert')).toContainText('不符合 Opus 单张条件')
   await inspector.getByLabel('仅按 Opus 条件发送').uncheck()
-  await inspector.getByRole('button', { name: '图生图当前格' }).click()
-  await inspector.getByRole('button', { name: '确认生成', exact: true }).click()
+  for (const candidate of [5, 6]) {
+    await inspector.getByRole('button', { name: '图生图当前格' }).click()
+    await confirmImage.click()
+    await expect(inspector.getByRole('button', { name: '使用候选 ' + candidate })).toBeVisible()
+  }
   await expect(inspector.getByRole('button', { name: '使用候选 6' })).toBeVisible()
   const checkLast = () => page.evaluate(() => {
     const job = (window as typeof window & { testGeneration: { requests: {
@@ -266,12 +300,12 @@ test('imports a page, submits two ordered candidates per panel, resumes failure,
   }] }
   await page.getByLabel('分镜脚本 JSON').fill(JSON.stringify(patch))
   await page.getByRole('button', { name: '应用修订到当前页' }).click()
-  await expect(page.getByText('已更新第 1 格，下次整页生图将重做第 1 格', { exact: true })).toBeVisible()
+  await expect(page.getByText('已更新第 1 格，补本页候选图时将重做第 1 格', { exact: true })).toBeVisible()
   await expect(panels(page)).toHaveCount(2)
   await expect(inspector.getByRole('button', { name: '使用候选 7' })).toBeVisible()
-  await inspector.getByRole('button', { name: '生成整页', exact: true }).click()
-  await expect(inspector.getByText(/生成 1 格、2 张/)).toBeVisible()
-  await inspector.getByRole('button', { name: '确认生成', exact: true }).click()
+  await nextImage.click()
+  await expect(inspector.getByText(/生成第 1 格的 1 张图/)).toBeVisible()
+  await confirmImage.click()
   await expect(inspector.getByRole('button', { name: '使用候选 8', exact: true })).toHaveAttribute('aria-pressed', 'true')
   const sent = await page.evaluate(() => (window as typeof window & {
     testGeneration: { requests: { input: string; parameters: { v4_prompt: { caption: { base_caption: string } } } }[] }

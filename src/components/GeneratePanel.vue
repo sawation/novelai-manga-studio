@@ -10,8 +10,8 @@ import { generatedCandidate } from '../core/candidates'
 import { estimateJobs, pageGenerationJobs, panelGenerationSettings, validateGenerationJobs, type PanelJob } from '../core/PageGeneration'
 import { maximumReferences, panelPreciseReferences, preciseReferenceLabels, supportsPreciseReferences } from '../core/PreciseReferences'
 import { hasOpusUsage, opusEligible, type NovelAIAccount } from '../core/NovelAICost'
-import type { GenerationResult } from '../core/GenerationProvider'
- import type { PreviewAssets } from '../core/previews'
+import { generateMockPreview, type GenerationResult } from '../core/GenerationProvider'
+import type { PreviewAssets } from '../core/previews'
 import FormNumber from './FormNumber.vue'
 import ProjectStyleEditor from './ProjectStyleEditor.vue'
 import ProjectGenerationEditor from './ProjectGenerationEditor.vue'
@@ -23,9 +23,8 @@ const emit = defineEmits<{ settings: []; result: [text: string]; error: [error: 
 const editor = useMangaEditor()
 const native = nativeBridge()
 const loading = ref(false)
-const approval = ref<{ jobs: PanelJob[]; selectNew: boolean; opusOnly: boolean }>()
+const approval = shallowRef<{ job: PanelJob; selectNew: boolean; opusOnly: boolean }>()
 const opusOnly = ref(true)
-const stopping = ref(false)
 const progress = ref('')
 const inspected = ref('')
 const imageMenu = ref('')
@@ -81,10 +80,12 @@ const canUseReferences = computed(() => supportsPreciseReferences(effective.valu
 const pageJobs = computed(() => editor.project && editor.page ? pageGenerationJobs(editor.project, editor.page) : [])
 const panelJobs = computed(() => editor.project && editor.page && editor.panel
   ? pageGenerationJobs(editor.project, editor.page, editor.panel.id) : [])
+const mockJobs = computed(() => editor.project && editor.page
+  ? pageGenerationJobs(editor.project, editor.page, undefined, 'mock') : [])
 const readyPage = computed(() => Boolean(editor.page?.panels.length && editor.page.panels.every(panel => panel.activeId)))
 const unbound = computed(() => editor.panel?.cast.filter(role =>
   role.kind !== 'object' && role.useAppearance !== false && role.role && !role.characterId).map(role => role.role).join('、'))
-const canRun = (jobs: PanelJob[]) => Boolean(native) && props.tokenSaved && !loading.value && jobs.length > 0
+const canRun = (job?: PanelJob) => Boolean(native && props.tokenSaved && !loading.value && job)
 const estimate = (jobs: PanelJob[]) => estimateJobs(jobs, props.account)
 const cost = (jobs: PanelJob[]) => {
   const { minimum, maximum } = estimate(jobs)
@@ -136,76 +137,83 @@ function applyRecommended(entirePage: boolean) {
   else editor.changePanel(panel => apply(panel.generation))
   emit('result', (entirePage ? '本页' : '当前格') + '已应用推荐设置')
 }
-function start(jobs: PanelJob[], selectNew = false) {
-  if (!canRun(jobs)) return
-  try { validateGenerationJobs(jobs) } catch (error) { emit('error', error); return }
-  const withReferences = opusOnly.value && jobs.find(job => job.request.preciseReferences?.length)
-  if (withReferences) {
-    emit('error', new Error('第 ' + withReferences.order + ' 格使用精准参考，会消耗 Anlas。可关闭该格精准参考，或取消「仅按 Opus 条件发送」后确认费用。'))
+function start(next?: PanelJob, selectNew = false) {
+  if (!next || !canRun(next)) return
+  const job = { ...next, count: 1 }
+  try { validateGenerationJobs([job]) } catch (error) { emit('error', error); return }
+  if (opusOnly.value && job.request.preciseReferences?.length) {
+    emit('error', new Error('第 ' + job.order + ' 格使用精准参考，会消耗 Anlas。可关闭该格精准参考，或取消「仅按 Opus 条件发送」后确认费用。'))
     return
   }
-  const ineligible = opusOnly.value && jobs.find(job => !opusEligible(job.request.settings))
-  if (ineligible) {
-    emit('error', new Error('第 ' + ineligible.order + ' 格不符合 Opus 单张条件。请用文生图、最多 28 步、总像素不超过 1024 × 1024，或取消「仅按 Opus 条件发送」。'))
+  if (opusOnly.value && !opusEligible(job.request.settings)) {
+    emit('error', new Error('第 ' + job.order + ' 格不符合 Opus 单张条件。请用文生图、最多 28 步、总像素不超过 1024 × 1024，或取消「仅按 Opus 条件发送」。'))
     return
   }
-  approval.value = { jobs, selectNew, opusOnly: opusOnly.value }
+  approval.value = { job, selectNew, opusOnly: opusOnly.value }
 }
-async function generate({ jobs, selectNew, opusOnly: checkOpus }: NonNullable<typeof approval.value>) {
+
+function confirmGeneration() {
+  const pending = approval.value
   approval.value = undefined
+  if (!native || !pending || !canRun(pending.job)) return
+  const novel = new NovelAIProvider(native)
+  return run([pending.job], async job => {
+    if (pending.opusOnly && !hasOpusUsage(await novel.account())) {
+      throw new Error('没有可确认的 Opus 生图额度')
+    }
+    return novel.generate(job.request)
+  }, pending.selectNew, true)
+}
+
+function generateMockPage() {
+  approval.value = undefined
+  const previews = mockJobs.value.flatMap(job => Array.from({ length: job.count }, (_, index) => {
+    const settings = job.request.settings
+    const seed = settings.seed === null ? null : (settings.seed + index) >>> 0
+    return { ...job, request: { ...job.request, settings: { ...settings, seed } } }
+  }))
+  return run(previews, job => generateMockPreview(job.request, '第 ' + job.order + ' 格'))
+}
+
+async function run(jobs: PanelJob[], create: (job: PanelJob) => Promise<GenerationResult>, selectNew = false, online = false) {
   const page = editor.page
   const doc = editor.project
-  if (!native || !page || !doc || !canRun(jobs)) return
-  const novel = new NovelAIProvider(native)
+  if (!page || !doc || loading.value || !jobs.length) return
   loading.value = true
-  stopping.value = false
   emit('busy', true)
   let savedCount = 0
   let current: PanelJob | undefined
   const panelExists = (id: string) => editor.project?.id === doc.id
     && editor.project.pages.find(item => item.id === page.id)?.panels.some(item => item.id === id)
-  async function save(job: PanelJob, results: GenerationResult[]) {
-    for (const result of results) {
+  try {
+    for (const job of jobs) {
+      current = job
+      if (!panelExists(job.panelId)) throw new Error('目标分镜已被移除')
+      progress.value = '第 ' + job.order + ' 格 · 已保存 ' + savedCount + ' 张'
+      const result = await create(job)
       if (!panelExists(job.panelId)) throw new Error('目标分镜已被移除')
       const saved = await generatedCandidate(job.request, result)
       if (!panelExists(job.panelId)) throw new Error('目标分镜已被移除')
       editor.changePanel(draft => {
         const firstOfRevision = job.scriptRevision !== undefined && draft.scriptRevision === job.scriptRevision
-          && !draft.candidates.some(item => item.scriptRevision === job.scriptRevision)
+          && !draft.candidates.some(item => item.source === saved.source && item.scriptRevision === job.scriptRevision)
+        const active = draft.candidates.find(item => item.id === draft.activeId)
         saved.scriptRevision = job.scriptRevision
         draft.candidates.push(saved)
-        if (!draft.activeId || firstOfRevision || (selectNew && savedCount === 0)) draft.activeId = saved.id
-      }, job.panelId, page!.id)
+        if (!active || selectNew || (online && active.source === 'mock')
+          || (firstOfRevision && (online || active.source === 'mock'))) draft.activeId = saved.id
+      }, job.panelId, page.id)
       inspected.value = saved.id
       savedCount++
     }
-  }
-  try {
-    for (const job of jobs) {
-      if (stopping.value) break
-      current = job
-      if (!panelExists(job.panelId)) throw new Error('目标分镜已被移除')
-      progress.value = '第 ' + job.order + ' 格 · 已保存 ' + savedCount + ' 张'
-      const request = job.request
-      const { settings } = request
-      const prepared = await novel.prepareSource(request)
-      for (let index = 0; index < job.count && !stopping.value; index++) {
-        if (checkOpus && !hasOpusUsage(await novel.account())) throw new Error('没有可确认的 Opus 生图额度，已暂停发送')
-        if (stopping.value) break
-        if (!panelExists(job.panelId)) throw new Error('目标分镜已被移除')
-        const seed = settings.seed === null ? null : (settings.seed + index) >>> 0
-        const single = { ...request, settings: { ...settings, seed } }
-        await save(job, await novel.generateBatch(single, 1, prepared))
-      }
-    }
-    emit('result', (stopping.value ? '队列已停止，' : '') + '已保存 ' + savedCount + ' 张候选图')
+    emit('result', '已保存 ' + savedCount + ' 张' + (online ? '候选图' : '离线预览'))
   } catch (error) {
     emit('error', new Error('第 ' + current?.order + ' 格：' + (error instanceof Error ? error.message : String(error))
       + '。本轮已保存 ' + savedCount + ' 张。'))
   } finally {
     loading.value = false
     emit('busy', false)
-    emit('refresh', false)
+    if (online) emit('refresh', false)
   }
 }
 </script>
@@ -219,12 +227,12 @@ async function generate({ jobs, selectNew, opusOnly: checkOpus }: NonNullable<ty
       <button :disabled="!tokenSaved || accountLoading || loading" @click="emit('refresh', true)">{{ accountLoading ? '刷新中…' : '刷新账户' }}</button>
     </div>
     <label v-if="native" class="check"><input v-model="opusOnly" type="checkbox" :disabled="loading">仅按 Opus 条件发送</label>
-    <p v-if="native" class="muted">NovelAI 逐张生成。启用时每张请求前检查 Opus 额度，实际扣费由 NovelAI 结算。</p>
-    <p class="muted" v-if="pageJobs.length">{{ pageJobs.length }} 格待补图 · {{ estimate(pageJobs).count }} 张 · 预计 {{ cost(pageJobs) }}</p>
-    <p class="muted" v-else-if="readyPage">本页候选图已齐，选格可继续生成新图。</p>
-    <p class="muted" v-else>局部重绘在独立窗口中提交。</p>
+    <p v-if="native" class="muted">每次确认向 NovelAI 提交一张。勾选 Opus 选项时，请求前会检查额度。</p>
+    <p v-if="pageJobs.length" class="muted">{{ pageJobs.length }} 格待补图 · {{ estimate(pageJobs).count }} 张<span v-if="native"> · 预计 {{ cost(pageJobs) }}</span></p>
+    <p v-else-if="native && readyPage" class="muted">本页候选图已齐，选格可继续生成新图。</p>
     <div class="button-row wrap">
-      <button class="primary" :disabled="!canRun(pageJobs)" @click="start(pageJobs)"><PhSparkle/>生成整页</button>
+      <button v-if="native" class="primary" :disabled="!canRun(pageJobs[0])" @click="start(pageJobs[0])"><PhSparkle/>补本页下一张</button>
+      <button :disabled="loading || !mockJobs.length" @click="generateMockPage">生成整页离线预览</button>
       <button :disabled="!readyPage || loading" @click="emit('export')">导出整页 PNG</button>
       <button :disabled="!editor.page.panels.length || loading" @click="applyRecommended(true)">本页采用推荐设置</button>
     </div>
@@ -232,23 +240,21 @@ async function generate({ jobs, selectNew, opusOnly: checkOpus }: NonNullable<ty
     <ProjectStyleEditor :disabled="loading"/>
     <div v-if="loading" class="confirmation" role="status">
       <p>{{ progress || '准备生图…' }}</p>
-      <button :disabled="stopping" @click="stopping = true">{{ stopping ? '当前请求完成后停止' : '停止队列' }}</button>
     </div>
     <div v-if="approval" class="confirmation">
-      <p>生成 {{ approval.jobs.length }} 格、{{ estimate(approval.jobs).count }} 张。预计 {{ cost(approval.jobs) }}。</p>
-      <p v-if="estimate(approval.jobs).referenceFee">精准参考附加费 {{ estimate(approval.jobs).referenceFee }} Anlas，已计入上述预估。</p>
-      <p v-if="account?.anlas !== undefined && estimate(approval.jobs).maximum > account.anlas" class="warning">估算上限超过当前余额。</p>
-      <div class="button-row"><button class="primary" @click="generate(approval)">确认生成</button><button @click="approval = undefined">取消</button></div>
+      <p>生成第 {{ approval.job.order }} 格的 1 张图。预计 {{ cost([approval.job]) }}。</p>
+      <p v-if="estimate([approval.job]).referenceFee">精准参考附加费 {{ estimate([approval.job]).referenceFee }} Anlas，已计入上述预估。</p>
+      <p v-if="account?.anlas !== undefined && estimate([approval.job]).maximum > account.anlas" class="warning">估算上限超过当前余额。</p>
+      <div class="button-row"><button class="primary" @click="confirmGeneration">确认生成</button><button @click="approval = undefined">取消</button></div>
     </div>
     <template v-if="editor.panel">
     <div class="section-title"><strong>当前格设置</strong><button :disabled="loading" @click="applyToPage">应用到本页</button></div>
     <div class="button-row"><button :disabled="loading" @click="applyRecommended(false)">当前格采用推荐设置</button></div>
     <div class="button-row wrap">
-      <button v-if="setup.imageMode !== 'infill'" :disabled="!canRun(panelJobs)" @click="start(panelJobs, true)">
-        <PhSparkle/>{{ panelAction }} · {{ setup.samples }} 张
+      <button v-if="native && setup.imageMode !== 'infill'" :disabled="!canRun(panelJobs[0])" @click="start(panelJobs[0], true)">
+        <PhSparkle/>{{ panelAction }} · 1 张
       </button>
       <button :disabled="!source || loading" @click="openInpaint">局部重绘与人物变换</button>
-      <span v-if="panelJobs.length" class="muted">预计 {{ cost(panelJobs) }}</span>
     </div>
     <label class="field"><span>模型</span><select :value="setup.model" :disabled="loading"
       @change="patch('model', read($event) as GenerationSettings['model'])">
@@ -326,7 +332,7 @@ async function generate({ jobs, selectNew, opusOnly: checkOpus }: NonNullable<ty
           <img v-if="assets[item.assetId]" :src="assets[item.assetId]?.src" alt="" draggable="false">
           <PhCheck v-if="editor.panel.activeId === item.id"/>
         </button>
-        <button class="candidate-meta" @click="inspected = item.id">{{ item.source === 'import' ? '本地导入' : item.source === 'mock' ? '旧版预览' : item.source === 'local' ? '本地编辑' : item.edit ? 'NovelAI 重绘' : 'NovelAI' }}
+        <button class="candidate-meta" @click="inspected = item.id">{{ item.source === 'import' ? '本地导入' : item.source === 'mock' ? '离线预览' : item.source === 'local' ? '本地编辑' : item.edit ? 'NovelAI 重绘' : 'NovelAI' }}
           <span v-if="item.settings">Seed {{ item.settings.seed }}</span></button>
         <button v-if="imageMenu === item.id || !hasGallery()" class="candidate-meta"
           :aria-label="saveLabel + ' · 候选 ' + (index + 1)" @click="saveCandidate(item.assetId, item.id, index)">

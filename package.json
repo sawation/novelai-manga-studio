@@ -1,11 +1,12 @@
 {
   "name": "novelai-manga-studio",
   "productName": "NovelAI Manga Studio",
-  "version": "0.2.18",
+  "version": "0.2.19",
   "packageManager": "pnpm@11.25.0",
   "private": true,
   "description": "本地日式漫画分镜工作室",
   "author": "NovelAI Manga Studio contributors",
+  "license": "MIT",
   "type": "module",
   "main": "desktop/main.cjs",
   "scripts": {
@@ -45,11 +46,12 @@
   "build": {
     "appId": "studio.manga.local",
     "directories": {
-      "output": "release/windows-0.2.18"
+      "output": "release/windows-0.2.19"
     },
     "files": [
       "dist/**/*",
       "desktop/**/*",
+      "LICENSE",
       "package.json"
     ],
     "win": {

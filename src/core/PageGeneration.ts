@@ -1,4 +1,4 @@
-import { clone, type Page, type Panel, type Project } from './model'
+import { clone, type GenerationSettings, type Page, type Panel, type Project } from './model'
 import { bounds, clamp, mangaOrder } from './PanelLayoutEngine'
 import { buildPrompt } from './PromptBuilder'
 import { compatibleSettings, validateNovelRequest } from './NovelAIProvider'
@@ -31,11 +31,11 @@ export function panelGenerationSettings(page: Page, panel: Panel) {
   return size ? { ...settings, width: size.width, height: size.height } : settings
 }
 
-export function pageGenerationJobs(project: Project, page: Page, panelId?: string): PanelJob[] {
+export function pageGenerationJobs(project: Project, page: Page, panelId?: string, provider: GenerationSettings['provider'] = 'novelai'): PanelJob[] {
   const panels = page.manualOrder ? page.panels : mangaOrder(page.panels, item => item.points[0])
   return panels.flatMap((panel, index) => {
     if (panelId && panel.id !== panelId) return []
-    const settings = panelGenerationSettings(page, panel)
+    const settings = { ...panelGenerationSettings(page, panel), provider }
     if (settings.imageMode === 'infill') return []
     const filled = panelId ? 0 : panel.candidates.filter(item =>
       !item.edit && item.source === settings.provider && item.scriptRevision === panel.scriptRevision).length
