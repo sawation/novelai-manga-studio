@@ -16,5 +16,5 @@ export default defineConfig({
     },
   }],
   build: { target: 'chrome105' },
-  server: { watch: { ignored: ['**/release/**', '**/android/**', '**/test-results/**', '**/playwright-report/**'] } },
+  server: { watch: { ignored: ['**/.obit/**', '**/release/**', '**/android/**', '**/test-results/**', '**/playwright-report/**'] } },
 })

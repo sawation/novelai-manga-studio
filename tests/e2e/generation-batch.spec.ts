@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 
 type Request = { input: string; action: string; parameters: { seed: number; n_samples: number; image?: string } }
 type Fixture = { requests: Request[]; concurrency: number; maxConcurrency: number; waiting: boolean; release?: () => void;
-  gateAfter: number; waitGenerate?: boolean; rejectStatus?: number; timeout?: boolean; storageFailure?: boolean; quota?: boolean; hang?: boolean }
+  gateAfter: number; waitGenerate?: boolean; rejectStatus?: number; timeout?: boolean; storageFailure?: boolean; projectFailure?: boolean; quota?: boolean; hang?: boolean }
 type PanelRow = { id: string; activeId: string; candidates: { id: string; assetId: string; settings: { seed: number } }[] }
 type DBRows = {
   projects: { id: string; pages: { id: string; name: string; panels: PanelRow[] }[] }[]
@@ -53,10 +53,12 @@ async function bridge(page: Page) {
           }
           if (fixture.timeout) throw new Error('Simulated transport timeout')
           if (fixture.rejectStatus) return json({}, fixture.rejectStatus)
-          if (fixture.storageFailure) {
+          if (fixture.storageFailure || fixture.projectFailure) {
+            const failStore = fixture.projectFailure ? 'projects' : 'assets'
+            fixture.projectFailure = false
             const original = IDBObjectStore.prototype.put
             IDBObjectStore.prototype.put = function (this: IDBObjectStore, value: unknown, key?: IDBValidKey) {
-              if (this.name === 'assets') {
+              if (this.name === failStore) {
                 IDBObjectStore.prototype.put = original
                 this.transaction.abort()
                 return original.call(this, value, key)
@@ -349,4 +351,158 @@ test('editing the target while it generates stages the returned image and never 
   expect(onlyProject(await data(page)).pages[1]!.panels[0]!.activeId).toBeNull()
   expect(await count(page)).toBe(1)
   await expect(prompt).toHaveValue('updated drawing kept')
+})
+
+test('one uninterrupted start draws exactly the 5 new pages, with 12 older pages untouched', async ({ page }) => {
+  await create(page)
+  await addPages(page, script('BEFORE', 11))
+  await addPages(page, script('AUTO', 5))
+  await choose(page, '绘制本次导入的 5 页')
+  expect(await count(page)).toBe(0)
+  await start(page).click()
+  await done(page, 40)
+  const rows = await data(page)
+  const pages = onlyProject(rows).pages
+  const calls = await page.evaluate(() => window.batchTest.requests)
+  expect(calls).toHaveLength(40)
+  expect(pages.slice(0, 12).flatMap(p => p.panels.flatMap(panel => panel.candidates))).toEqual([])
+  expect(await page.evaluate(() => window.batchTest.maxConcurrency)).toBe(1)
+  const targets = pages.slice(12).flatMap((p, i) => p.panels.flatMap((panel, j) => {
+    expect(panel.candidates).toHaveLength(2)
+    return panel.candidates.map(item => ({ pageId: p.id, panelId: panel.id, id: item.id,
+      marker: 'AUTO-p' + (i + 1) + '-g' + (j + 1), seed: item.settings.seed }))
+  }))
+  expect(latest(rows).tasks.map(({ pageId, panelId, id }, i) => ({
+    pageId, panelId, id, marker: /AUTO-p\d+-g\d+/.exec(calls[i]!.input)?.[0], seed: calls[i]!.parameters.seed,
+  }))).toEqual(targets)
+  await choose(page, '绘制本次导入的 5 页')
+  await expect(start(page)).toBeDisabled()
+  expect(await count(page)).toBe(40)
+})
+
+test('locked panel opt-in, seed replay, append only, and changed selection while paused', async ({ page }) => {
+  await create(page)
+  await addPages(page, script('REPLAY', 1, 1))
+  await choose(page, '绘制本次导入的 1 页')
+  await start(page).click()
+  await done(page, 2)
+  const before = onlyProject(await data(page)).pages[1]!.panels[0]!
+  await inspector(page).getByLabel('锁定此格（批量默认跳过）').check()
+  await choose(page, '重绘本页')
+  await expect(start(page)).toBeDisabled()
+  await page.getByLabel('包含锁定格').check()
+  await page.getByLabel('沿用原 Seed').check()
+  await page.getByLabel('仅追加，不切换').check()
+  await start(page).click()
+  await expect.poll(async () => onlyProject(await data(page)).pages[1]!.panels[0]!.candidates.length).toBe(4)
+  await done(page, 2)
+  const after = onlyProject(await data(page)).pages[1]!.panels[0]!
+  expect(after.activeId).toBe(before.activeId)
+  expect(after.candidates.slice(2).map(c => c.settings.seed)).toEqual(before.candidates.map(c => c.settings.seed))
+  await page.evaluate(() => { window.batchTest.gateAfter = 4 })
+  await choose(page, '重绘本页')
+  await expect(page.getByLabel('包含锁定格')).not.toBeChecked()
+  await page.getByLabel('包含锁定格').check()
+  await start(page).click()
+  await expect.poll(() => page.evaluate(() => window.batchTest.waiting)).toBe(true)
+  await drawQueue(page).getByRole('button', { name: '暂停', exact: true }).click()
+  await page.evaluate(() => { window.batchTest.gateAfter = -1; window.batchTest.release?.() })
+  await expect(drawQueue(page)).toContainText('已暂停')
+  await page.getByRole('button', { name: '使用候选 2', exact: true }).click()
+  await drawQueue(page).getByRole('button', { name: '继续', exact: true }).click()
+  await expect(drawQueue(page)).toContainText('目标已调整')
+  expect(await count(page)).toBe(4)
+})
+
+test('paid batch cannot silently resume in Opus-only mode after restart', async ({ page }) => {
+  await create(page)
+  await addPages(page, script('PAID', 1, 1))
+  await choose(page, '绘制本次导入的 1 页')
+  await inspector(page).getByLabel('仅按 Opus 条件发送').uncheck()
+  await page.evaluate(() => { window.batchTest.rejectStatus = 401 })
+  await start(page).click()
+  await expect(drawQueue(page)).toContainText('拒绝认证')
+  await page.reload()
+  await drawing(page).click()
+  await expect(drawQueue(page)).toContainText('若要继续付费批次')
+  const retry = drawQueue(page).getByRole('button', { name: '仅重试失败项' })
+  await expect(retry).toBeDisabled()
+  await expect(drawQueue(page).getByRole('button', { name: '继续', exact: true })).toBeDisabled()
+  expect(await count(page)).toBe(1)
+  await inspector(page).getByLabel('仅按 Opus 条件发送').uncheck()
+  await retry.click()
+  await expect(drawQueue(page)).toContainText('已保存 1/2')
+  await expect(drawQueue(page)).toContainText('已暂停')
+  expect(await count(page)).toBe(2)
+})
+
+test('a failed project transaction leaves the previous display and retries the staged image without a second charge', async ({ page }) => {
+  await create(page)
+  await addPages(page, script('DURABLE', 1, 1))
+  await choose(page, '绘制本次导入的 1 页')
+  await start(page).click()
+  await done(page, 2)
+  const previous = onlyProject(await data(page)).pages[1]!.panels[0]!
+  await page.evaluate(() => { window.batchTest.projectFailure = true })
+  await choose(page, '重绘本页')
+  await start(page).click()
+  await expect(drawQueue(page)).toContainText('已收到图片，但存储失败')
+  expect(await count(page)).toBe(3)
+  expect(onlyProject(await data(page)).pages[1]!.panels[0]).toEqual(previous)
+  await expect(page.getByRole('button', { name: '使用候选 3', exact: true })).toHaveCount(0)
+  await drawQueue(page).getByRole('button', { name: '继续', exact: true }).click()
+  await done(page, 2)
+  expect(await count(page)).toBe(4)
+  const updated = onlyProject(await data(page)).pages[1]!.panels[0]!
+  expect(updated.candidates).toHaveLength(4)
+  expect(updated.activeId).toBe(updated.candidates[2]!.id)
+})
+
+test('redraw restart resumes the frozen task IDs and seeds, regardless of historical candidate count', async ({ page }) => {
+  await create(page)
+  await addPages(page, script('HISTORY', 1, 2))
+  await choose(page, '绘制本次导入的 1 页')
+  await start(page).click()
+  await done(page, 4)
+  await page.evaluate(() => { window.batchTest.gateAfter = 5 })
+  await choose(page, '重绘本页')
+  await start(page).click()
+  await expect.poll(() => page.evaluate(() => window.batchTest.waiting)).toBe(true)
+  await drawQueue(page).getByRole('button', { name: '暂停', exact: true }).click()
+  await page.evaluate(() => window.batchTest.release?.())
+  await expect(drawQueue(page)).toContainText('已暂停')
+  const plan = latest(await data(page)).tasks
+  expect(plan.map(t => t.state)).toEqual(['saved', 'pending', 'pending', 'pending'])
+  await page.reload()
+  await drawing(page).click()
+  await drawQueue(page).getByRole('button', { name: '继续', exact: true }).click()
+  await done(page, 4)
+  const rows = await data(page)
+  expect(await count(page)).toBe(8)
+  expect(onlyProject(rows).pages[1]!.panels.flatMap(panel => panel.candidates.slice(2).map(c => c.id))).toEqual(plan.map(t => t.id))
+  expect(await page.evaluate(() => window.batchTest.requests.slice(4).map(c => c.parameters.seed))).toEqual(plan.map(t => t.request.settings.seed))
+})
+
+test('switching projects stages the response in its original queue and does not write into another project', async ({ page }) => {
+  await create(page)
+  await addPages(page, script('ORIGIN', 1, 1))
+  await page.evaluate(() => { window.batchTest.waitGenerate = true })
+  await choose(page, '绘制本次导入的 1 页')
+  await start(page).click()
+  await expect.poll(() => page.evaluate(() => window.batchTest.waiting)).toBe(true)
+  await page.getByRole('navigation', { name: '已打开项目' }).getByRole('button', { name: '新建项目' }).click()
+  const management = page.getByRole('dialog', { name: '项目管理' })
+  await management.getByRole('textbox', { name: '新项目名称' }).fill('另一项目')
+  await management.getByRole('button', { name: '创建项目' }).click()
+  await expect(page.locator('.project-tab-name[aria-pressed=true]')).toHaveText('另一项目')
+  await page.evaluate(() => { window.batchTest.waitGenerate = false; window.batchTest.release?.() })
+  await expect.poll(async () => latest(await data(page)).state).toBe('paused')
+  expect((await data(page)).projects.flatMap(p => p.pages.flatMap(pg => pg.panels.flatMap(x => x.candidates)))).toHaveLength(0)
+  await page.locator('.project-tab-name', { hasText: '队列验收' }).click()
+  await drawing(page).click()
+  await drawQueue(page).getByRole('button', { name: '继续', exact: true }).click()
+  await done(page, 2)
+  expect(await count(page)).toBe(2)
+  const rows = await data(page)
+  expect(rows.projects.flatMap(p => p.pages).filter(pg => pg.panels.some(x => x.candidates.length)).map(pg => pg.name)).toEqual(['ORIGIN 1'])
 })

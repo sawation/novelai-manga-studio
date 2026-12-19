@@ -107,6 +107,22 @@ describe('project script role binding', () => {
     expect(stale.bubbles[0]?.speakerId).toBe('chosen')
   })
 
+  it('does not resolve a missing ZIP role to a different local character with a colliding ID', async () => {
+    const a = fixture()
+    setRememberedRole(a, 'sam', 'chosen')
+    a.pages.push(scriptDirector.prepare(spec, a)[0]!)
+    a.characters = []
+    const { doc } = await importProjectZip(await projectZip(a))
+    const shared = emptyLibrary()
+    shared.characters = [{ ...newCharacter(), id: 'chosen', name: 'sam' }]
+    const merged = mergeProjectLibrary(shared, doc)
+    const unresolved = merged.scriptRoleBindings![0]!.characterId
+    expect(unresolved).not.toBe('chosen')
+    expect(merged.pages.at(-1)!.panels[0]!.cast[0]!.characterId).toBe(unresolved)
+    expect(merged.pages.at(-1)!.panels[0]!.bubbles[0]!.speakerId).toBe(unresolved)
+    expect(scriptDirector.prepare(spec, { ...merged, ...shared })[0]!.panels[0]!.cast[0]!.characterId).toBe(unresolved)
+  })
+
   it('matches legacy v1 names and excludes object-only labels', () => {
     const a = fixture()
     setRememberedRole(a, 'sam', 'chosen')

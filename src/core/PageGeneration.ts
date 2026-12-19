@@ -44,10 +44,11 @@ export function panelGenerationRequest(project: Project, page: Page, panel: Pane
 }
 
 export function pageGenerationJobs(project: Project, page: Page, panelId?: string, provider: GenerationSettings['provider'] = 'novelai',
-  mode: 'fill' | 'redraw' = 'fill'): PanelJob[] {
+  mode: 'fill' | 'redraw' = 'fill', includeLocked = false): PanelJob[] {
   const panels = page.manualOrder ? page.panels : mangaOrder(page.panels, item => item.points[0])
   return panels.flatMap((panel, index) => {
     if (panelId && panel.id !== panelId) return []
+    if (!panelId && panel.generationLocked && !includeLocked) return []
     if (panel.generation.imageMode === 'infill') return []
     const filled = panelId || mode === 'redraw' ? 0 : panel.candidates.filter(item =>
       !item.edit && item.source === provider && item.scriptRevision === panel.scriptRevision).length

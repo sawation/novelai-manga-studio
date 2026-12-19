@@ -28,11 +28,13 @@ const ids = computed(() => scope.value === 'page' ? editor.page ? [editor.page.i
 const preview = computed(() => open.value && editor.project ? batchPreview(editor.project, ids.value, options.value, props.account) : undefined)
 const estimate = computed(() => preview.value?.estimate)
 const existing = computed(() => queue.batch && ['ready', 'running', 'paused'].includes(queue.batch.state))
+const paidBlocked = computed(() => !!queue.batch && !queue.batch.options.opusOnly && props.opusOnly
+  && queue.batch.tasks.some(job => ['pending', 'failed', 'unknown'].includes(job.state)))
 const activeTask = computed(() => {
   const tasks = queue.batch?.tasks ?? []
   return tasks.find(job => job.id === queue.inFlight) ?? tasks.find(job => !['saved', 'skipped'].includes(job.state)) ?? tasks.at(-1)
 })
-const troublesome = computed(() => queue.batch?.tasks.filter(job => ['failed', 'unknown', 'received'].includes(job.state) || job.state === 'pending' && job.error) ?? [])
+const troublesome = computed(() => queue.busy ? [] : queue.batch?.tasks.filter(job => ['failed', 'unknown', 'received'].includes(job.state) || job.state === 'pending' && job.error) ?? [])
 const skipped = computed(() => queue.batch?.tasks.filter(job => job.state === 'skipped').length ?? 0)
 const saved = computed(() => queue.batch?.tasks.filter(job => job.state === 'saved').length ?? 0)
 const pageTotal = computed(() => new Set(queue.batch?.tasks.map(task => task.pageId)).size)
@@ -45,6 +47,9 @@ watch(() => queue.busy, (value, previous) => { if (previous && !value) emit('ref
 function show(target: typeof scope.value, action: BatchMode) {
   scope.value = target
   mode.value = action
+  includeLocked.value = false
+  reuseSeed.value = false
+  appendOnly.value = false
   if (!checkedPages.value.length && editor.page) checkedPages.value = [editor.page.id]
   open.value = true
 }
@@ -140,6 +145,10 @@ function restore() {
         第 {{ activeTask.pageOrder }}/{{ pageTotal }} 页 · 第 {{ activeTask.panelOrder }}/{{ activeTask.panelsOnPage }} 格 ·
         候选 {{ activeTask.index }}/{{ activeTask.count }} · 已保存 {{ saved }}/{{ queue.batch.tasks.length }}<span v-if="skipped"> · 已跳过 {{ skipped }}</span>
       </p>
+      <p v-if="queue.batch && !queue.batch.rolledBack && queue.batch.state !== 'finished'" :class="paidBlocked ? 'warning' : 'muted'">
+        {{ queue.batch.options.opusOnly ? '本批固定仅按 Opus 条件发送。' : '本批允许消耗 Anlas。' }}
+        <span v-if="paidBlocked">若要继续付费批次，请先取消上方「仅按 Opus 条件发送」。</span>
+      </p>
       <p v-if="queue.intent" class="muted">当前已发出的请求会继续接收，本批不会再发新请求。</p>
       <p v-if="queue.batch?.error" class="warning">{{ queue.batch.error }}</p>
       <p v-if="queue.feedback" class="warning">{{ queue.feedback }}</p>
@@ -148,15 +157,15 @@ function restore() {
         <button v-if="queue.batch.state === 'running' || queue.batch.state === 'paused' || queue.batch.state === 'ready'"
           :disabled="queue.intent === 'stop'" @click="queue.stop">停止</button>
         <button v-if="queue.batch.state !== 'finished' && !queue.batch.rolledBack"
-          :disabled="queue.busy || unavailable || !tokenSaved || queue.batch.state === 'running'" @click="queue.resume(bridge)">继续</button>
-        <button v-if="troublesome.some(job => job.state === 'failed') && !queue.batch.rolledBack" :disabled="queue.busy || unavailable || !tokenSaved"
+          :disabled="paidBlocked || queue.busy || unavailable || !tokenSaved || queue.batch.state === 'running'" @click="queue.resume(bridge)">继续</button>
+        <button v-if="troublesome.some(job => job.state === 'failed') && !queue.batch.rolledBack" :disabled="paidBlocked || queue.busy || unavailable || !tokenSaved"
           @click="queue.resume(bridge, true)">仅重试失败项</button>
         <button v-if="queue.batch.options.mode === 'redraw' && saved && !queue.batch.rolledBack"
           :disabled="queue.busy || unavailable" @click="restore">恢复上一版（保留新候选）</button>
       </div>
       <ul v-if="troublesome.length">
         <li v-for="job in troublesome" :key="job.id">
-          <button @click="locate(job)">{{ job.pageName }} · 第 {{ job.panelOrder }} 格 · 候选 {{ job.index }}</button>
+          <button @click="locate(job)">{{ job.pageName }} · 第 {{ job.readingOrder ?? job.panelOrder }} 格 · 候选 {{ job.index }}</button>
           {{ state[job.state] }}：{{ job.error }}
           <div class="button-row wrap">
             <button v-if="job.state === 'unknown'" :disabled="queue.busy" @click="allowRetry(job.id)">重试未知结果（可能再扣费）</button>

@@ -5,7 +5,7 @@ import { batchPreview, freezeBatch, sameTarget, applyBatchCandidate,
   type BatchOptions, type BatchTask, type GenerationBatch } from '../core/GenerationBatch'
 import { makeAsset, projectStorage } from '../core/ProjectStorage'
 import { NovelAIBusyError, NovelAIPreflightCancelled, NovelAIProvider, NovelAIResponseError } from '../core/NovelAIProvider'
-import { hasOpusUsage, estimateNovelAI } from '../core/NovelAICost'
+import { hasOpusUsage, estimateNovelAI, opusEligible } from '../core/NovelAICost'
 import type { NativeBridge } from '../core/NativeBridge'
 import { preciseReferenceCost } from '../core/PreciseReferences'
 import { useMangaEditor } from './MangaEditor'
@@ -107,11 +107,15 @@ export const useGenerationQueue = defineStore('generation-queue', () => {
   }, { immediate: true, flush: 'sync' })
 
   function currentTarget(job: BatchTask) {
-    try { return sameTarget(editor.project, job) } catch { return false }
+    try { return !!working && sameTarget(editor.project, job, working) } catch { return false }
   }
 
   function maySubmit(b: GenerationBatch, job: BatchTask) {
     if (intent.value) return false
+    if (editor.saveFailed) {
+      b.error = '本机保存失败，请先重试保存。'
+      return false
+    }
     if (!currentTarget(job)) {
       job.error = '目标已调整、移除或切换项目，请核对或跳过。'
       b.error = where(job) + '：' + job.error
@@ -119,7 +123,7 @@ export const useGenerationQueue = defineStore('generation-queue', () => {
     }
     return true
   }
-  const where = (job: BatchTask) => job.pageName + ' · 第 ' + job.panelOrder + ' 格'
+  const where = (job: BatchTask) => job.pageName + ' · 第 ' + (job.readingOrder ?? job.panelOrder) + ' 格'
 
   async function persist(b: GenerationBatch, asset?: Asset) {
     publish(b)
@@ -148,7 +152,8 @@ export const useGenerationQueue = defineStore('generation-queue', () => {
         if (forceAppend) {
           if (job.candidate && !panel.candidates.some(item => item.id === job.id)) panel.candidates.push(job.candidate)
         } else applyBatchCandidate(b, job, panel)
-      }, undefined, clone(b))
+        job.activeAfterSave = panel.activeId
+      }, undefined, b)
       if (!write) throw new Error('无法保存到目标项目')
       await write
       publish(b)
@@ -198,10 +203,6 @@ export const useGenerationQueue = defineStore('generation-queue', () => {
         b.error = where(job) + '：请先处理失败项或结果未知项。'
         break
       }
-      if (editor.saveFailed) {
-        b.error = '项目本机保存失败。请先重试项目保存，队列没有发出新请求。'
-        break
-      }
       if (!maySubmit(b, job)) break
       delete job.error
       inFlight.value = job.id
@@ -210,6 +211,9 @@ export const useGenerationQueue = defineStore('generation-queue', () => {
         if (navigator.onLine === false) throw new Error('设备离线，尚未发送。')
         prepared = await novel.prepareSource(job.request)
         if (!maySubmit(b, job)) break
+        if (b.options.opusOnly && (job.request.preciseReferences?.length || !opusEligible(job.request.settings))) {
+          throw new Error('该任务不符合 Opus 单张条件，未发送。')
+        }
         const account = await novel.account()
         if (b.options.opusOnly && !hasOpusUsage(account)) throw new Error('无法确认剩余 Opus 生图额度，未发送。')
         if (!b.options.opusOnly && account.anlas !== undefined) {
@@ -301,8 +305,8 @@ export const useGenerationQueue = defineStore('generation-queue', () => {
       || batch.value && ['ready', 'running', 'paused'].includes(batch.value.state)) return
     const b = freezeBatch(project, plan, options)
     return handle(async () => {
-      const previous = (await projectStorage.batches(project.id))[0]
-      if (previous && ['ready', 'running', 'paused'].includes(previous.state)) {
+      const previous = (await projectStorage.batches(project.id)).find(entry => ['ready', 'running', 'paused'].includes(entry.state))
+      if (previous) {
         publish(previous)
         throw new Error('该项目有尚未结束的批次，请先处理')
       }
@@ -317,6 +321,9 @@ export const useGenerationQueue = defineStore('generation-queue', () => {
     return handle(async () => {
       const saved = retained.get(b.id)?.batch ?? await projectStorage.batch(b.id) ?? b
       if (saved.state === 'finished' || saved.rolledBack) { publish(saved); return }
+      if (saved.state === 'running' || saved.tasks.some(job => job.state === 'sending')) {
+        throw new Error('批次状态已变化，请重新打开项目核对发送记录。')
+      }
       const only = failedOnly ? new Set(saved.tasks.filter(job => job.state === 'failed').map(job => job.id)) : undefined
       working = saved
       await run(saved, bridge, only)
@@ -377,7 +384,7 @@ export const useGenerationQueue = defineStore('generation-queue', () => {
             panel.activeId = target.originalActiveId
           }
         }
-      }, undefined, clone(saved))
+      }, undefined, saved)
       if (!write) throw new Error('无法保存回退结果')
       await write
       publish(saved)

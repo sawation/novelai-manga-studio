@@ -100,8 +100,11 @@ export const useMangaEditor = defineStore('manga-editor', () => {
   function commit(edit: (draft: Project) => void, group?: string, batch?: GenerationBatch) {
     const previous = project.value
     if (!previous) return
+    const prior = batch ? { document: currentProject.value, history: history.value, future: future.value } : undefined
     const next = clone(previous)
     edit(next)
+    // Capture progress after the mutation records the per-panel selection.
+    if (batch) batch = clone(batch)
     if (JSON.stringify(next) === JSON.stringify(previous)) return batch ? persist(previous, batch) : undefined
     const changes = libraryDiff(previous, next)
     for (const change of changes) {
@@ -119,7 +122,20 @@ export const useMangaEditor = defineStore('manga-editor', () => {
     future.value = []
     if (changes.length) library.value = { characters: next.characters, scenes: next.scenes, stylePresets: next.stylePresets }
     currentProject.value = { ...next, ...emptyLibrary() }
-    return persist(next, batch)
+    const snapshot = currentProject.value
+    const write = persist(next, batch)
+    if (!prior) return write
+    return write.catch(error => {
+      // The image is already staged separately. If the atomic project + progress
+      // transaction aborts, leave the old selection in place for a save-only retry.
+      if (currentProject.value === snapshot) {
+        currentProject.value = prior.document
+        history.value = prior.history
+        future.value = prior.future
+        lastGroup = undefined
+      }
+      throw error
+    })
   }
 
   function changePage(edit: (draft: Page) => void) {

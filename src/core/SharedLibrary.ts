@@ -43,6 +43,17 @@ export function mergeProjectLibrary(library: SharedLibrary, project: Project): P
     scenes: mergeEntries(library.scenes, doc.scenes, doc.name),
     stylePresets: mergeEntries(library.stylePresets, doc.stylePresets, doc.name),
   }
+  // A missing character in a backup must not bind to an unrelated local record
+  // just because the two devices happen to have used the same ID.
+  const localIds = new Set(library.characters.map(item => item.id))
+  const reserveMissing = (id: string | null) => {
+    if (id && !maps.characters.has(id) && localIds.has(id)) maps.characters.set(id, newId())
+  }
+  for (const binding of doc.scriptRoleBindings ?? []) reserveMissing(binding.characterId)
+  for (const page of doc.pages) for (const panel of page.panels) {
+    for (const role of panel.cast) reserveMissing(role.characterId)
+    for (const bubble of panel.bubbles) reserveMissing(bubble.speakerId)
+  }
   const preferences = emptyPreferences()
   for (const kind of libraryKinds) {
     const previous = doc.libraryPreferences?.[kind] ?? [...maps[kind].keys()]
