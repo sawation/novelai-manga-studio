@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 
 type Request = { input: string; action: string; parameters: { seed: number; n_samples: number; image?: string } }
 type Fixture = { requests: Request[]; concurrency: number; maxConcurrency: number; waiting: boolean; release?: () => void;
-  gateAfter: number; rejectStatus?: number; timeout?: boolean; storageFailure?: boolean; quota?: boolean; hang?: boolean }
+  gateAfter: number; waitGenerate?: boolean; rejectStatus?: number; timeout?: boolean; storageFailure?: boolean; quota?: boolean; hang?: boolean }
 type PanelRow = { id: string; activeId: string; candidates: { id: string; assetId: string; settings: { seed: number } }[] }
 type DBRows = {
   projects: { id: string; pages: { id: string; name: string; panels: PanelRow[] }[] }[]
@@ -46,6 +46,11 @@ async function bridge(page: Page) {
         try {
           await new Promise(resolve => setTimeout(resolve, 10))
           if (fixture.hang) await new Promise(() => {})
+          if (fixture.waitGenerate) {
+            fixture.waiting = true
+            await new Promise<void>(resolve => { fixture.release = resolve })
+            fixture.waiting = false
+          }
           if (fixture.timeout) throw new Error('Simulated transport timeout')
           if (fixture.rejectStatus) return json({}, fixture.rejectStatus)
           if (fixture.storageFailure) {
@@ -308,4 +313,40 @@ test('redraw freezes the selected img2img base; loss of an asset stops before di
   await start(page).click()
   await expect(drawQueue(page)).toContainText('底图或精准参考文件不存在')
   expect(await count(page)).toBe(4)
+})
+
+test('stop during a live request saves exactly the received result without dispatching more', async ({ page }) => {
+  await create(page)
+  await addPages(page, script('STOP', 1, 2))
+  await page.evaluate(() => { window.batchTest.waitGenerate = true })
+  await choose(page, '绘制本次导入的 1 页')
+  await start(page).click()
+  await expect.poll(() => page.evaluate(() => window.batchTest.waiting)).toBe(true)
+  await drawQueue(page).getByRole('button', { name: '停止', exact: true }).click()
+  await page.evaluate(() => { window.batchTest.waitGenerate = false; window.batchTest.release?.() })
+  await expect(drawQueue(page)).toContainText('已停止')
+  await expect(drawQueue(page)).toContainText('已保存 1/4')
+  expect(await count(page)).toBe(1)
+  expect(latest(await data(page)).tasks.map(job => job.state)).toEqual(['saved', 'pending', 'pending', 'pending'])
+})
+
+test('editing the target while it generates stages the returned image and never replaces the edited panel', async ({ page }) => {
+  await create(page)
+  await addPages(page, script('EDIT', 1, 1))
+  await page.evaluate(() => { window.batchTest.waitGenerate = true })
+  await choose(page, '绘制本次导入的 1 页')
+  await start(page).click()
+  await expect.poll(() => page.evaluate(() => window.batchTest.waiting)).toBe(true)
+  const prompt = inspector(page).getByLabel('正向提示词', { exact: true })
+  await prompt.fill('updated drawing kept')
+  await prompt.blur()
+  await page.evaluate(() => { window.batchTest.waitGenerate = false; window.batchTest.release?.() })
+  await expect(drawQueue(page)).toContainText('目标已变化，未覆盖分镜')
+  expect(onlyProject(await data(page)).pages[1]!.panels[0]!.candidates).toHaveLength(0)
+  expect(latest(await data(page)).tasks[0]!.state).toBe('received')
+  await drawQueue(page).getByRole('button', { name: '保留为候选，不切换', exact: true }).click()
+  await expect.poll(async () => onlyProject(await data(page)).pages[1]!.panels[0]!.candidates.length).toBe(1)
+  expect(onlyProject(await data(page)).pages[1]!.panels[0]!.activeId).toBeNull()
+  expect(await count(page)).toBe(1)
+  await expect(prompt).toHaveValue('updated drawing kept')
 })
