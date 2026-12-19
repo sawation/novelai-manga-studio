@@ -1,3 +1,4 @@
+import type { GenerationBatch } from './GenerationBatch'
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
 import { type Asset, type Project, migrateProject, newId } from './model'
 import { applyLibraryChanges, emptyLibrary, mergeProjectLibrary, type LibraryChange, type SharedLibrary } from './SharedLibrary'
@@ -6,19 +7,21 @@ interface StudioDB extends DBSchema {
   projects: { key: string; value: Project }
   assets: { key: string; value: Asset }
   library: { key: 'shared'; value: SharedLibrary }
+  generationBatches: { key: string; value: GenerationBatch; indexes: { projectId: string } }
 }
 
 export class ProjectStorage {
   private db?: Promise<IDBPDatabase<StudioDB>>
 
   private connection() {
-    return this.db ??= openDB<StudioDB>('novelai-manga-studio', 2, {
+    return this.db ??= openDB<StudioDB>('novelai-manga-studio', 3, {
       upgrade(db, version) {
         if (version === 0) {
           db.createObjectStore('projects', { keyPath: 'id' })
           db.createObjectStore('assets', { keyPath: 'id' })
         }
-        db.createObjectStore('library')
+        if (version < 2) db.createObjectStore('library')
+        if (version < 3) db.createObjectStore('generationBatches', { keyPath: 'id' }).createIndex('projectId', 'projectId')
       },
       blocking(_version, _requested, event) { (event.target as IDBDatabase).close() },
     })
@@ -56,15 +59,34 @@ export class ProjectStorage {
     return library
   }
 
-  async save(project: Project, changes: LibraryChange[]) {
+  async save(project: Project, changes: LibraryChange[], batch?: GenerationBatch) {
     const db = await this.connection()
-    const tx = db.transaction(['projects', 'library'], 'readwrite')
+    const tx = db.transaction(['projects', 'library', 'generationBatches'], 'readwrite')
     const store = tx.objectStore('library')
     const current = (await store.get('shared')) ?? emptyLibrary()
     const library = applyLibraryChanges(current, changes)
     await Promise.all([tx.done, tx.objectStore('projects').put({ ...project, ...emptyLibrary() }),
-      ...(changes.length ? [store.put(library, 'shared')] : [])])
+      ...(changes.length ? [store.put(library, 'shared')] : []),
+      ...(batch ? [tx.objectStore('generationBatches').put(batch)] : [])])
     return library
+  }
+
+  async batches(projectId: string) {
+    return (await (await this.connection()).getAllFromIndex('generationBatches', 'projectId', projectId))
+      .sort((a, b) => b.startedAt - a.startedAt || b.id.localeCompare(a.id))
+  }
+
+  async batch(id: string) {
+    return (await this.connection()).get('generationBatches', id)
+  }
+
+  async saveBatch(batch: GenerationBatch, asset?: Asset) {
+    const db = await this.connection()
+    if (!asset) { await db.put('generationBatches', batch); return }
+    const tx = db.transaction(['generationBatches', 'assets'], 'readwrite')
+    // Both requests and the transaction rejection must be observed even if a put throws synchronously.
+    const stage = async () => Promise.all([tx.objectStore('generationBatches').put(batch), tx.objectStore('assets').put(asset)])
+    await Promise.all([tx.done, stage()])
   }
 
   async add(project: Project, assets: Asset[]) {

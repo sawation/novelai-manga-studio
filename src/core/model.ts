@@ -112,6 +112,7 @@ const candidateSchema = z.object({
   sourceAssetId: id.optional(),
   scriptRevision: id.optional(),
   preciseReferences: z.array(generationReferenceSchema).optional(),
+  batchId: id.optional(),
   prompt: text, negative: text, settings: generationSchema.nullable(),
   characters: z.array(z.object({ positive: text, negative: text, center: point, spatialId: actorId.optional() })).max(22),
 })
@@ -121,6 +122,7 @@ export const panelSchema = z.object({
   crop: cropSchema, activeId: id.nullable(), candidates: z.array(candidateSchema),
   bubbles: z.array(bubbleSchema), shot: storedShotSchema, sceneId: id.nullable(),
   cast: z.array(characterPlacement).max(22), space: spaceSchema.optional(),
+  generationLocked: z.boolean().optional(),
   scriptRevision: id.optional(), scriptSnapshot: z.string().optional(),
   prompt: text, negative: text, override: z.boolean(), generation: generationSchema,
 })

@@ -16,6 +16,7 @@ import StudioLibrary from './components/StudioLibrary.vue'
 import ProjectStyleEditor from './components/ProjectStyleEditor.vue'
 import SpatialEditor from './components/SpatialEditor.vue'
 import FormNumber from './components/FormNumber.vue'
+import { useGenerationQueue } from './stores/GenerationQueue'
 import { useMangaEditor } from './stores/MangaEditor'
 import { clone, newId, newPage, newPanel, type LayoutTemplate, type Page, type ProjectGenerationDefaults } from './core/model'
 import { layouts, layoutRows, moveQuad, type Layout } from './core/PanelLayoutEngine'
@@ -33,6 +34,8 @@ import { projectStorage } from './core/ProjectStorage'
 type Tab = 'panel' | 'dialogue' | 'image' | 'generation'
 type Modal = 'projects' | 'new-page' | 'page' | 'library' | 'script' | 'settings' | 'export' | 'space' | ''
 const editor = useMangaEditor()
+const generationQueue = useGenerationQueue()
+const batchImportRequest = ref(0)
 const native = nativeBridge()
 const ready = ref(false)
 const theme = ref(localStorage.getItem('manga.theme') === 'dark' ? 'dark' : 'light')
@@ -61,6 +64,7 @@ const projectTabs = ref<HTMLElement>()
 const exportType = ref<'page' | 'pages' | 'project'>('page')
 const exportRatio = ref(1)
 const script = ref('')
+const importingScript = ref(false)
 const scriptDrafts = new Map<string, string>()
 const revisionSource = ref('')
 const scriptExample = JSON.stringify({ version: storyboardVersion, name: '教室里的信', next: '翻页后揭开信封内的字条。', panels: [
@@ -277,11 +281,25 @@ function exportReadyPage() {
   exportRatio.value = 1
   exportFile()
 }
-function appendScript() {
-  if (!editor.project || !script.value.trim()) return
+async function appendScript() {
+  if (!editor.project || !script.value.trim() || importingScript.value) return
+  importingScript.value = true
   try {
-    const pages = scriptDirector.prepare(parseScript(script.value), editor.project)
-    editor.commit(draft => draft.pages.push(...pages))
+    const project = editor.project
+    const projectId = project.id
+    const parsed = parseScript(script.value)
+    const pages: Page[] = []
+    for (const input of Array.isArray(parsed) ? parsed : [parsed]) {
+      pages.push(...scriptDirector.prepare(input, { ...project, pages: [...project.pages, ...pages] }))
+    }
+    if (!pages.length) throw new Error('没有可追加的页面')
+    await editor.commit(draft => draft.pages.push(...pages))
+    if (editor.project?.id !== projectId) return
+    if (editor.saveFailed) {
+      script.value = ''
+      throw new Error('页面已读入但未保存，请重试项目保存，不要重复导入。')
+    }
+    generationQueue.recordImport(projectId, pages.map(page => page.id))
     editor.selectPage(pages[0]!.id)
     if (pages[0]!.panels[0]) editor.select(pages[0]!.panels[0].id)
     tab.value = 'panel'
@@ -291,7 +309,7 @@ function appendScript() {
   } catch (problem) {
     const issue = problem instanceof ZodError ? problem.issues[0] : undefined
     fail(issue ? new Error('脚本字段 ' + issue.path.join('.') + '：' + issue.message) : problem)
-  }
+  } finally { importingScript.value = false }
 }
 
 function applyScriptRevision() {
@@ -329,9 +347,24 @@ function saveSelectedImage() {
   const item = panel?.candidates.find(candidate => candidate.id === panel.activeId)
   if (item) void savePanelImage(item.assetId, (editor.page?.name ?? '分镜') + '-当前格-' + item.id.slice(0, 8))
 }
-function readScript(file: File) {
-  if (file.size > 2 * 1024 * 1024) return fail(new Error('脚本文件不能超过 2 MB'))
-  void file.text().then(text => { script.value = text }).catch(fail)
+async function readScriptFiles(event: Event) {
+  const input = event.target as HTMLInputElement
+  const files = [...(input.files ?? [])].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
+  input.value = ''
+  if (!files.length) return
+  if (files.some(file => file.size > 2 * 1024 * 1024) || files.reduce((sum, file) => sum + file.size, 0) > 12 * 1024 * 1024) {
+    return fail(new Error('每个脚本文件最多 2 MB，本次合计最多 12 MB'))
+  }
+  try {
+    if (files.length === 1) script.value = await files[0]!.text()
+    else {
+      const normalized = await Promise.all(files.map(async file => {
+        try { return parseScript(await file.text()) }
+        catch { throw new Error(file.name + ' 不是有效的 JSON，未添加任何页面') }
+      }))
+      script.value = JSON.stringify(normalized.flat(), null, 2)
+    }
+  } catch (error) { fail(error) }
 }
 
 async function refreshAccount(report = true) {
@@ -484,7 +517,10 @@ onUnmounted(() => { window.removeEventListener('keydown', keydown); clearTimeout
           </div>
           <PanelInspector v-else-if="tab !== 'generation'" :tab="tab" :crop-mode="mode === 'crop'" @image="putImage"
             @crop="setMode(mode === 'crop' ? 'select' : 'crop')" @dialogue="showTools('dialogue')" @page="openDialog('page')" @library="openDialog('library')" @space="openDialog('space')"/>
-          <GeneratePanel v-show="tab === 'generation'" :assets="assets" :token-saved="tokenSaved"
+          <button v-if="native && tab !== 'generation' && generationQueue.latestImportIds.length"
+            :disabled="generationQueue.busy || generating" @click="showTools('generation'); batchImportRequest++"
+            class="import-batch-launch">绘制本次导入的 {{ generationQueue.latestImportIds.length }} 页</button>
+          <GeneratePanel v-show="tab === 'generation'" :assets="assets" :token-saved="tokenSaved" :batch-import-request="batchImportRequest"
             :account="account" :account-loading="accountLoading" @refresh="refreshAccount" @export="exportReadyPage"
             @settings="openDialog('settings')" @error="fail" @result="announce" @busy="generating = $event" @save-image="savePanelImage"/>
         </aside>
@@ -618,7 +654,7 @@ onUnmounted(() => { window.removeEventListener('keydown', keydown); clearTimeout
       </div>
       <StudioLibrary v-else-if="modal === 'library'" @error="fail"/>
       <div v-else-if="modal === 'script'" class="dialog-form">
-        <p class="muted">新脚本可追加页面。AI 改好的整页脚本或定点修订可应用到当前页。</p>
+        <p class="muted">新脚本可追加页面，多选文件按文件名自然排序。AI 改好的整页脚本或定点修订可应用到当前页。</p>
         <details class="inspector-section">
           <summary>给分镜 AI 的格式提示词</summary>
           <label class="field"><span>复制给 DeepSeek 或其他分镜 AI</span>
@@ -626,7 +662,7 @@ onUnmounted(() => { window.removeEventListener('keydown', keydown); clearTimeout
           </label>
         </details>
         <div class="button-row wrap">
-          <label class="button file-button">选择 JSON 文件<input type="file" accept=".json,application/json" @change="fileHandler($event, readScript)"></label>
+          <label class="button file-button">选择 JSON 文件<input type="file" accept=".json,application/json" multiple @change="readScriptFiles"></label>
           <button @click="script = scriptExample">填入示例脚本</button>
           <button v-if="editor.page?.panels.length" @click="revisionSource = scriptForRevision(editor.page)">提取当前页给 AI</button>
         </div>
@@ -634,7 +670,7 @@ onUnmounted(() => { window.removeEventListener('keydown', keydown); clearTimeout
           <textarea :value="revisionSource" class="script-input" readonly rows="6" @focus="($event.target as HTMLTextAreaElement).select()"/></label>
         <label class="field"><span>分镜脚本 JSON</span><textarea v-model="script" class="script-input" spellcheck="false" rows="13"/></label>
         <div class="button-row wrap">
-          <button class="primary" :disabled="!script.trim()" @click="appendScript">导入并追加分镜</button>
+          <button class="primary" :disabled="!script.trim() || importingScript" @click="appendScript">导入并追加分镜</button>
           <button :disabled="!script.trim() || !editor.page?.panels.length || generating" @click="applyScriptRevision">应用修订到当前页</button>
         </div>
       </div>

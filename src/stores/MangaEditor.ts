@@ -1,3 +1,4 @@
+import type { GenerationBatch } from '../core/GenerationBatch'
 import { defineStore } from 'pinia'
 import { computed, ref, shallowRef } from 'vue'
 import { clone, newId, newPanel, newProject, type Asset, type Page, type Panel, type Project, type ProjectGenerationDefaults } from '../core/model'
@@ -67,14 +68,14 @@ export const useMangaEditor = defineStore('manga-editor', () => {
 
   async function refresh() { projects.value = await projectStorage.list() }
 
-  function persist(next: Project) {
+  function persist(next: Project, batch?: GenerationBatch) {
     const targetLibrary = library.value
     const ticket = ++revision
     status.value = '保存中…'
     saveFailed.value = false
-    writes = writes.then(async () => {
+    const write = writes.then(async () => {
       try {
-        const stored = await projectStorage.save(next, libraryDiff(savedLibrary, targetLibrary))
+        const stored = await projectStorage.save(next, libraryDiff(savedLibrary, targetLibrary), batch)
         savedLibrary = targetLibrary
         if (ticket === revision) {
           savedLibrary = stored
@@ -89,17 +90,19 @@ export const useMangaEditor = defineStore('manga-editor', () => {
             ? problem.message : '保存失败，请重试或导出备份'
           saveFailed.value = true
         }
+        if (batch) throw problem
       }
     })
-    return writes
+    writes = write.catch(() => {})
+    return write
   }
 
-  function commit(edit: (draft: Project) => void, group?: string) {
+  function commit(edit: (draft: Project) => void, group?: string, batch?: GenerationBatch) {
     const previous = project.value
     if (!previous) return
     const next = clone(previous)
     edit(next)
-    if (JSON.stringify(next) === JSON.stringify(previous)) return
+    if (JSON.stringify(next) === JSON.stringify(previous)) return batch ? persist(previous, batch) : undefined
     const changes = libraryDiff(previous, next)
     for (const change of changes) {
       if (change.before || !change.after) continue
@@ -116,7 +119,7 @@ export const useMangaEditor = defineStore('manga-editor', () => {
     future.value = []
     if (changes.length) library.value = { characters: next.characters, scenes: next.scenes, stylePresets: next.stylePresets }
     currentProject.value = { ...next, ...emptyLibrary() }
-    void persist(next)
+    return persist(next, batch)
   }
 
   function changePage(edit: (draft: Page) => void) {
@@ -329,7 +332,7 @@ export const useMangaEditor = defineStore('manga-editor', () => {
   return {
     project, page, panel, bubble, selected, bubbleId, projects, openProjects, status, saveFailed, history, future,
     initialize, open, close, start, create: (name: string, layout: Layout | null) => start(newProject(name, layout)),
-    commit, changePage, changePanel, changeProjectGeneration, selectPage, select, undo, redo, addPage, duplicatePage, removePage,
+    commit, waitForWrites: () => writes, changePage, changePanel, changeProjectGeneration, selectPage, select, undo, redo, addPage, duplicatePage, removePage,
     reorderPage, addPanel, duplicateSelection, removeSelection, reorder,
     retry: () => project.value && persist(project.value),
   }

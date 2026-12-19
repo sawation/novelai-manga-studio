@@ -118,8 +118,35 @@ function decodeError(response: NativeResponse, operation: 'test' | 'account' | '
   }
   return 'NovelAI ' + label + '失败（HTTP ' + status + '）'
 }
+export class NovelAIResponseError extends Error {
+  constructor(readonly status: number, message: string) { super(message) }
+}
+
+export class NovelAIPreflightCancelled extends Error {}
+
+export class NovelAIBusyError extends Error {
+  constructor() { super('已有在线生图请求在处理') }
+}
+
+// This guard also covers the existing confirmed single-panel and inpaint routes.
+let generating = false
+async function singleNativeGeneration<T>(run: () => Promise<T>): Promise<T> {
+  if (generating) throw new NovelAIBusyError()
+  const execute = async () => {
+    generating = true
+    try { return await run() } finally { generating = false }
+  }
+  if (globalThis.navigator?.locks) {
+    return navigator.locks.request('manga-native-generation', { ifAvailable: true }, lock => {
+      if (!lock) throw new NovelAIBusyError()
+      return execute()
+    })
+  }
+  return execute()
+}
+
 export async function decodeGenerationBatch(response: NativeResponse, seed: number, count: number) {
-  if (response.status < 200 || response.status >= 300) throw new Error(decodeError(response, 'generate'))
+  if (response.status < 200 || response.status >= 300) throw new NovelAIResponseError(response.status, decodeError(response, 'generate'))
   const bytes = bytesFromBase64(response.base64)
   const type = response.contentType.toLowerCase()
   let images: { bytes: Uint8Array; seed: number }[] = [{ bytes, seed }]
@@ -173,12 +200,15 @@ export class NovelAIProvider implements GenerationProvider {
     return { ...source, preciseReferences: await preparePreciseReferences(request.preciseReferences) }
   }
 
-  async generateBatch(request: GenerationRequest, count: number, prepared?: PreparedNovelSource, trace?: InpaintTrace, matching?: ColorOptions) {
+  async generateBatch(request: GenerationRequest, count: number, prepared?: PreparedNovelSource, trace?: InpaintTrace, matching?: ColorOptions, beforeSend?: () => boolean) {
     const settings = compatibleSettings(request.settings)
     const seed = settings.seed ?? randomSeed()
     const source = prepared ?? await this.prepareSource(request)
     const payload = novelPayload(request, seed, count, source)
-    const results = await decodeGenerationBatch(await this.bridge.novelRequest({ operation: 'generate', payload }), seed, count)
+    const results = await decodeGenerationBatch(await singleNativeGeneration(() => {
+      if (beforeSend && !beforeSend()) throw new NovelAIPreflightCancelled()
+      return this.bridge.novelRequest({ operation: 'generate', payload })
+    }), seed, count)
     return Promise.all(results.map(async result => ({ ...result,
       image: settings.imageMode === 'infill' && source ? await compositeInpaint(result.image, source, settings.width, settings.height, trace, matching) : result.image,
       settings: { ...settings, seed: result.seed },

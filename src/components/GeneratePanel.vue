@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { PhCheck, PhDownloadSimple, PhGear, PhSparkle } from '@phosphor-icons/vue'
+import { useGenerationQueue } from '../stores/GenerationQueue'
+import BatchGenerationPanel from './BatchGenerationPanel.vue'
 import { useMangaEditor } from '../stores/MangaEditor'
 import { defaultGeneration, imageModes, models, negativePresets, qualityPresets, recommendedGeneration, samplers, type Candidate, type GenerationSettings } from '../core/model'
 import { modelLabels, samplerLabels, NovelAIProvider, compatibleSettings } from '../core/NovelAIProvider'
@@ -17,10 +19,11 @@ import ProjectStyleEditor from './ProjectStyleEditor.vue'
 import ProjectGenerationEditor from './ProjectGenerationEditor.vue'
 import InpaintWorkspace from './InpaintWorkspace.vue'
 
-const props = defineProps<{ assets: PreviewAssets; tokenSaved: boolean; account?: NovelAIAccount; accountLoading: boolean }>()
+const props = defineProps<{ assets: PreviewAssets; tokenSaved: boolean; account?: NovelAIAccount; accountLoading: boolean; batchImportRequest: number }>()
 const emit = defineEmits<{ settings: []; result: [text: string]; error: [error: unknown]; busy: [value: boolean];
   refresh: [report: boolean]; export: []; saveImage: [assetId: string, name: string] }>()
 const editor = useMangaEditor()
+const queue = useGenerationQueue()
 const native = nativeBridge()
 const loading = ref(false)
 const approval = shallowRef<{ job: PanelJob; selectNew: boolean; opusOnly: boolean }>()
@@ -85,7 +88,7 @@ const mockJobs = computed(() => editor.project && editor.page
 const readyPage = computed(() => Boolean(editor.page?.panels.length && editor.page.panels.every(panel => panel.activeId)))
 const unbound = computed(() => editor.panel?.cast.filter(role =>
   role.kind !== 'object' && role.useAppearance !== false && role.role && !role.characterId).map(role => role.role).join('、'))
-const canRun = (job?: PanelJob) => Boolean(native && props.tokenSaved && !loading.value && job)
+const canRun = (job?: PanelJob) => Boolean(native && props.tokenSaved && !loading.value && !queue.busy && job)
 const estimate = (jobs: PanelJob[]) => estimateJobs(jobs, props.account)
 const cost = (jobs: PanelJob[]) => {
   const { minimum, maximum } = estimate(jobs)
@@ -97,7 +100,7 @@ const inpaintSource = shallowRef<Candidate>()
 const source = computed(() => sourceCandidate.value ? props.assets[sourceCandidate.value.assetId] : undefined)
 const inpaintPreview = computed(() => inpaintSource.value ? props.assets[inpaintSource.value.assetId] : undefined)
 function openInpaint() {
-  if (!source.value || !sourceCandidate.value || loading.value) return
+  if (!source.value || !sourceCandidate.value || loading.value || queue.busy) return
   approval.value = undefined
   inpaintSource.value = sourceCandidate.value
   inpaintOpen.value = true
@@ -178,7 +181,7 @@ function generateMockPage() {
 async function run(jobs: PanelJob[], create: (job: PanelJob) => Promise<GenerationResult>, selectNew = false, online = false) {
   const page = editor.page
   const doc = editor.project
-  if (!page || !doc || loading.value || !jobs.length) return
+  if (!page || !doc || loading.value || queue.busy || !jobs.length) return
   loading.value = true
   emit('busy', true)
   let savedCount = 0
@@ -226,16 +229,19 @@ async function run(jobs: PanelJob[], create: (job: PanelJob) => Promise<Generati
       <div><span>Opus 生图额度</span><strong>{{ account?.usagePercent === undefined ? '—' : account.usagePercent + '%' }}</strong></div>
       <button :disabled="!tokenSaved || accountLoading || loading" @click="emit('refresh', true)">{{ accountLoading ? '刷新中…' : '刷新账户' }}</button>
     </div>
-    <label v-if="native" class="check"><input v-model="opusOnly" type="checkbox" :disabled="loading">仅按 Opus 条件发送</label>
-    <p v-if="native" class="muted">每次确认向 NovelAI 提交一张。勾选 Opus 选项时，请求前会检查额度。</p>
+    <label v-if="native" class="check"><input v-model="opusOnly" type="checkbox" :disabled="loading || queue.busy">仅按 Opus 条件发送</label>
+    <p v-if="native" class="muted">单张入口每次确认提交一张；批量绘制只在开始时确认。</p>
     <p v-if="pageJobs.length" class="muted">{{ pageJobs.length }} 格待补图 · {{ estimate(pageJobs).count }} 张<span v-if="native"> · 预计 {{ cost(pageJobs) }}</span></p>
     <p v-else-if="native && readyPage" class="muted">本页候选图已齐，选格可继续生成新图。</p>
     <div class="button-row wrap">
       <button v-if="native" class="primary" :disabled="!canRun(pageJobs[0])" @click="start(pageJobs[0])"><PhSparkle/>补本页下一张</button>
-      <button :disabled="loading || !mockJobs.length" @click="generateMockPage">生成整页离线预览</button>
+      <button :disabled="loading || queue.busy || !mockJobs.length" @click="generateMockPage">生成整页离线预览</button>
       <button :disabled="!readyPage || loading" @click="emit('export')">导出整页 PNG</button>
       <button :disabled="!editor.page.panels.length || loading" @click="applyRecommended(true)">本页采用推荐设置</button>
     </div>
+    <BatchGenerationPanel v-if="native" :bridge="native" :token-saved="tokenSaved" :account="account"
+      :opus-only="opusOnly" :unavailable="loading || inpaintOpen" :import-request="batchImportRequest"
+      @save-image="(id, name) => emit('saveImage', id, name)" @refresh="emit('refresh', false)"/>
     <ProjectGenerationEditor :disabled="loading" @result="emit('result', $event)"/>
     <ProjectStyleEditor :disabled="loading"/>
     <div v-if="loading" class="confirmation" role="status">
@@ -248,13 +254,15 @@ async function run(jobs: PanelJob[], create: (job: PanelJob) => Promise<Generati
       <div class="button-row"><button class="primary" @click="confirmGeneration">确认生成</button><button @click="approval = undefined">取消</button></div>
     </div>
     <template v-if="editor.panel">
+    <label class="check"><input type="checkbox" :checked="editor.panel.generationLocked ?? false"
+      @change="editor.changePanel(p => { p.generationLocked = ($event.target as HTMLInputElement).checked || undefined })">锁定此格（批量默认跳过）</label>
     <div class="section-title"><strong>当前格设置</strong><button :disabled="loading" @click="applyToPage">应用到本页</button></div>
     <div class="button-row"><button :disabled="loading" @click="applyRecommended(false)">当前格采用推荐设置</button></div>
     <div class="button-row wrap">
       <button v-if="native && setup.imageMode !== 'infill'" :disabled="!canRun(panelJobs[0])" @click="start(panelJobs[0], true)">
         <PhSparkle/>{{ panelAction }} · 1 张
       </button>
-      <button :disabled="!source || loading" @click="openInpaint">局部重绘与人物变换</button>
+      <button :disabled="!source || loading || queue.busy" @click="openInpaint">局部重绘与人物变换</button>
     </div>
     <label class="field"><span>模型</span><select :value="setup.model" :disabled="loading"
       @change="patch('model', read($event) as GenerationSettings['model'])">

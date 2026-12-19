@@ -31,25 +31,31 @@ export function panelGenerationSettings(page: Page, panel: Panel) {
   return size ? { ...settings, width: size.width, height: size.height } : settings
 }
 
-export function pageGenerationJobs(project: Project, page: Page, panelId?: string, provider: GenerationSettings['provider'] = 'novelai'): PanelJob[] {
+export function panelGenerationRequest(project: Project, page: Page, panel: Panel,
+  provider: GenerationSettings['provider'] = 'novelai'): GenerationRequest {
+  const settings = { ...panelGenerationSettings(page, panel), provider }
+  const { positive, negative, characters } = buildPrompt(project, panel)
+  const sourceAssetId = settings.imageMode === 'text' ? undefined
+    : panel.candidates.find(candidate => candidate.id === panel.activeId)?.assetId
+  const preciseReferences = settings.usePreciseReferences ? panelPreciseReferences(project, panel)
+    .map(({ kind, assetId, strength, preferSameOutfit }) => ({ kind, assetId, strength, preferSameOutfit })) : []
+  return clone({ positive, negative, characters, settings, sourceAssetId,
+    preciseReferences: preciseReferences.length ? preciseReferences : undefined })
+}
+
+export function pageGenerationJobs(project: Project, page: Page, panelId?: string, provider: GenerationSettings['provider'] = 'novelai',
+  mode: 'fill' | 'redraw' = 'fill'): PanelJob[] {
   const panels = page.manualOrder ? page.panels : mangaOrder(page.panels, item => item.points[0])
   return panels.flatMap((panel, index) => {
     if (panelId && panel.id !== panelId) return []
-    const settings = { ...panelGenerationSettings(page, panel), provider }
-    if (settings.imageMode === 'infill') return []
-    const filled = panelId ? 0 : panel.candidates.filter(item =>
-      !item.edit && item.source === settings.provider && item.scriptRevision === panel.scriptRevision).length
-    const count = settings.samples - filled
+    if (panel.generation.imageMode === 'infill') return []
+    const filled = panelId || mode === 'redraw' ? 0 : panel.candidates.filter(item =>
+      !item.edit && item.source === provider && item.scriptRevision === panel.scriptRevision).length
+    const count = panel.generation.samples - filled
     if (count <= 0) return []
-    if (settings.seed !== null) settings.seed = (settings.seed + filled) >>> 0
-    const { positive, negative, characters } = buildPrompt(project, panel)
-    const sourceAssetId = settings.imageMode === 'text' ? undefined
-      : panel.candidates.find(candidate => candidate.id === panel.activeId)?.assetId
-    const preciseReferences = settings.usePreciseReferences ? panelPreciseReferences(project, panel)
-      .map(({ kind, assetId, strength, preferSameOutfit }) => ({ kind, assetId, strength, preferSameOutfit })) : []
-    return [{ panelId: panel.id, order: index + 1, count, scriptRevision: panel.scriptRevision,
-      request: clone({ positive, negative, characters, settings, sourceAssetId,
-        preciseReferences: preciseReferences.length ? preciseReferences : undefined }) }]
+    const request = panelGenerationRequest(project, page, panel, provider)
+    if (request.settings.seed !== null) request.settings.seed = (request.settings.seed + filled) >>> 0
+    return [{ panelId: panel.id, order: index + 1, count, scriptRevision: panel.scriptRevision, request }]
   })
 }
 
