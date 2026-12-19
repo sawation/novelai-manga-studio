@@ -106,7 +106,20 @@ function openWindow() {
   void window.loadURL(origin + '/')
 }
 
-app.whenReady().then(() => {
+// Multiple project tabs share one local database and online generation queue.
+if (!app.requestSingleInstanceLock()) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    const window = BrowserWindow.getAllWindows()[0]
+    if (!window) return
+    if (window.isMinimized()) window.restore()
+    window.focus()
+  })
+  app.whenReady().then(initialize)
+}
+
+function initialize() {
   protocol.handle('mangastudio', async request => {
     const url = new URL(request.url)
     if (url.hostname !== 'app') return new Response(null, { status: 404 })
@@ -121,5 +134,5 @@ app.whenReady().then(() => {
   })
   registerBridge()
   openWindow()
-})
+}
 app.on('window-all-closed', () => app.quit())
