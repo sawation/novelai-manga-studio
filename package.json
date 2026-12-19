@@ -1,7 +1,7 @@
 {
   "name": "novelai-manga-studio",
   "productName": "NovelAI Manga Studio",
-  "version": "0.2.19",
+  "version": "0.2.20",
   "packageManager": "pnpm@11.25.0",
   "private": true,
   "description": "本地日式漫画分镜工作室",
@@ -18,7 +18,7 @@
     "desktop": "electron .",
     "build:windows": "pnpm build && electron-builder --win --x64",
     "android:sync": "pnpm build && cap sync android",
-    "build:android": "pnpm android:sync && cd android && gradlew.bat assembleDebug"
+    "build:android": "pnpm android:sync && node scripts/build-android.mjs"
   },
   "dependencies": {
     "@capacitor/core": "^8.0.0",
@@ -46,7 +46,7 @@
   "build": {
     "appId": "studio.manga.local",
     "directories": {
-      "output": "release/windows-0.2.19"
+      "output": "release/windows-0.2.20"
     },
     "files": [
       "dist/**/*",

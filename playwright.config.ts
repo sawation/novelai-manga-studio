@@ -10,6 +10,9 @@ export default defineConfig({
   use: {
     baseURL,
     channel: process.env.MANGA_BROWSER,
+    launchOptions: process.env.MANGA_CHROMIUM_PATH
+      ? { executablePath: process.env.MANGA_CHROMIUM_PATH }
+      : undefined,
     trace: 'retain-on-failure',
   },
   webServer: {
