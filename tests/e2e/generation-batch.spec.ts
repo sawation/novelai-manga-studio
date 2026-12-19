@@ -279,8 +279,10 @@ test('redraw freezes the selected img2img base; loss of an asset stops before di
   await start(page).click()
   await done(page, 2)
   const original = onlyProject(await data(page)).pages[1]!.panels[0]!
+  await drawing(page).click()
   await inspector(page).getByLabel('仅按 Opus 条件发送').uncheck()
-  await inspector(page).getByLabel('生成方式', { exact: true }).selectOption('img2img')
+  await drawing(page).click()
+  await inspector(page).getByRole('combobox', { name: /生成方式/ }).selectOption('img2img')
   await choose(page, '重绘本页')
   await start(page).click()
   await done(page, 2)
