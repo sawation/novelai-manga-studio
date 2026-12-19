@@ -50,6 +50,7 @@ export function mergeProjectLibrary(library: SharedLibrary, project: Project): P
   }
   const remap = (id: string | null, kind: LibraryKind) => id === null ? null : maps[kind].get(id) ?? id
   doc.stylePresetId = remap(doc.stylePresetId, 'stylePresets')
+  for (const binding of doc.scriptRoleBindings ?? []) binding.characterId = remap(binding.characterId, 'characters')!
   for (const page of doc.pages) for (const panel of page.panels) {
     panel.sceneId = remap(panel.sceneId, 'scenes')
     for (const role of panel.cast) role.characterId = remap(role.characterId, 'characters')
@@ -78,6 +79,7 @@ export function matchLibraryId(project: Project, kind: 'characters' | 'scenes', 
 export function projectLibraryBackup(project: Project): Project {
   if (!project.libraryPreferences) return project
   const characters = new Set(project.libraryPreferences.characters)
+  for (const binding of project.scriptRoleBindings ?? []) characters.add(binding.characterId)
   const scenes = new Set(project.libraryPreferences.scenes)
   const presets = new Set(project.libraryPreferences.stylePresets)
   if (project.stylePresetId) presets.add(project.stylePresetId)

@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { PhArrowsClockwise, PhCopy, PhCrop, PhImage, PhPlus, PhTrashSimple } from '@phosphor-icons/vue'
 import { bubbleLabels, dialogueLayout, newBubble } from '../core/DialogueEngine'
 import { cameraCaption, cameraPresets } from '../core/Camera'
 import { bubbleKinds, clone, defaultCrop, newId, type Bubble, type Panel, type Placement } from '../core/model'
 import { bounds, mangaOrder, resizeQuad, shapeIn, type Rect, type Shape } from '../core/PanelLayoutEngine'
 import { libraryLabel } from '../core/SharedLibrary'
+import { bindRoleOnPage, isPersonSpeaker, setRememberedRole } from '../core/RoleBindings'
 import { useMangaEditor } from '../stores/MangaEditor'
 import FormNumber from './FormNumber.vue'
 
@@ -13,6 +14,9 @@ const props = defineProps<{ tab: 'panel' | 'dialogue' | 'image'; cropMode: boole
 const emit = defineEmits<{ image: [file: File]; crop: []; dialogue: []; page: []; library: []; space: [] }>()
 const editor = useMangaEditor()
 const characters = computed(() => editor.project?.characters ?? [])
+const rememberRole = ref(true)
+watch(() => editor.page?.id, () => { rememberRole.value = true })
+const missingCharacter = (id: string | null) => !!id && !characters.value.some(character => character.id === id)
 const scenes = computed(() => editor.project?.scenes ?? [])
 const frame = computed(() => editor.panel && bounds(editor.panel.points))
 const crop = computed(() => editor.panel?.crop)
@@ -73,18 +77,30 @@ function removeCast(index: number) {
 function changeCast(index: number, edit: (item: Placement) => void) {
   editor.changePanel(panel => { const item = panel.cast[index]; if (item) edit(item) })
 }
+function bindNamedRole(role: string, characterId: string | null) {
+  const pageId = editor.page?.id
+  editor.commit(draft => {
+    const page = draft.pages.find(item => item.id === pageId)
+    if (!page) return
+    bindRoleOnPage(page, role, characterId)
+    if (characterId !== null && rememberRole.value) setRememberedRole(draft, role, characterId)
+  })
+}
 function bindRole(index: number, characterId: string | null) {
-  const role = editor.panel?.cast[index]?.role
-  if (!role) {
-    changeCast(index, item => { item.characterId = characterId; item.outfit = ''; item.expression = '' })
+  const person = editor.panel?.cast[index]
+  if (!person || person.kind === 'object') return
+  if (!person.role) {
+    changeCast(index, item => { item.characterId = characterId })
     return
   }
-  editor.changePage(page => {
-    for (const panel of page.panels) {
-      for (const item of panel.cast) if (item.kind !== 'object' && item.role === role) item.characterId = characterId
-      for (const bubble of panel.bubbles) if (bubble.speaker === role) bubble.speakerId = characterId
-    }
-  })
+  bindNamedRole(person.role, characterId)
+}
+const bindableSpeaker = computed(() => !!editor.panel && !!editor.bubble && editor.bubble.kind !== 'sfx'
+  && isPersonSpeaker(editor.panel, editor.bubble.speaker))
+function bindSpeaker(characterId: string | null) {
+  const speaker = editor.bubble?.speaker
+  if (speaker && bindableSpeaker.value) bindNamedRole(speaker, characterId)
+  else changeBubble(item => { item.speakerId = characterId })
 }
 function addBubble() {
   if (!editor.panel || !editor.page) return
@@ -142,6 +158,9 @@ function inputFile(event: Event) {
         <button @click="emit('library')">打开角色库</button>
         <span v-if="!characters.some(item => !item.archived)" class="muted">先在角色库新建角色并填写默认英文提示词。</span>
       </div>
+      <label v-if="editor.panel.cast.some(item => item.kind !== 'object' && item.role)" class="check">
+        <input v-model="rememberRole" type="checkbox">本项目记住此绑定
+      </label>
       <label class="field"><span>场景</span>
         <select :value="editor.panel.sceneId ?? ''" @change="editor.changePanel(p => p.sceneId = inputValue($event) || null)">
           <option value="">未指定</option><option v-for="scene in scenes.filter(item => !item.archived || item.id === editor.panel?.sceneId)" :key="scene.id" :value="scene.id">{{ libraryLabel(scenes, scene) }}</option>
@@ -153,13 +172,14 @@ function inputFile(event: Event) {
           <label v-if="person.kind !== 'object'" class="field grow"><span>人物</span>
             <select :value="person.characterId ?? ''" @change="bindRole(index, inputValue($event) || null)">
               <option value="">{{ person.role ? '未绑定 · 选择库中角色' : '自定义角色' }}</option>
+              <option v-if="missingCharacter(person.characterId)" :value="person.characterId">绑定已失效 · 请重新选择</option>
               <option v-for="character in characters.filter(item => !item.archived || item.id === person.characterId)" :key="character.id" :value="character.id">{{ libraryLabel(characters, character) }}</option>
             </select>
           </label>
           <button class="icon-button aligned" :aria-label="'移除角色 ' + (index + 1)" @click="removeCast(index)"><PhTrashSimple/></button>
         </div>
         <p v-if="person.kind !== 'object' && person.role && !person.characterId && editor.project?.characters.length" class="muted">可以选择名字不同的库中角色。</p>
-        <p v-if="person.kind !== 'object' && person.role" class="muted">选择会同步到这一页的同名角色。</p>
+        <p v-if="person.kind !== 'object' && person.role" class="muted">选择会同步到本页的同名角色和对白。</p>
         <label v-if="person.kind !== 'object'" class="check"><input type="checkbox" :checked="person.useAppearance !== false"
           @change="changeCast(index, p => { p.useAppearance = ($event.target as HTMLInputElement).checked })">带入角色库外貌和固定服装</label>
         <label v-if="person.kind !== 'object'" class="field"><span>服装</span><input :value="person.outfit" :list="'outfits-' + index" maxlength="12000" @change="changeCast(index, p => { p.outfit = inputValue($event) })">
@@ -233,7 +253,11 @@ function inputFile(event: Event) {
         <label class="field"><span>书写方向</span><select :value="editor.bubble.direction" @change="changeBubble(b => b.direction = inputValue($event) as Bubble['direction'])">
           <option value="horizontal">横排</option><option value="vertical">日式竖排</option></select></label>
       </div>
-      <label class="field"><span>说话人{{ editor.bubble.speaker ? ' · ' + editor.bubble.speaker : '' }}</span><select :value="editor.bubble.speakerId ?? ''" @change="changeBubble(b => b.speakerId = inputValue($event) || null)">
+      <label v-if="bindableSpeaker" class="check"><input v-model="rememberRole" type="checkbox">本项目记住此绑定</label>
+      <label class="field"><span>说话人{{ editor.bubble.speaker ? ' · ' + editor.bubble.speaker : '' }}</span>
+        <select :value="editor.bubble.speakerId ?? ''" :disabled="!!editor.bubble.speaker && !bindableSpeaker"
+          @change="bindSpeaker(inputValue($event) || null)">
+        <option v-if="missingCharacter(editor.bubble.speakerId)" :value="editor.bubble.speakerId">绑定已失效 · 请重新选择</option>
         <option value="">未指定</option><option v-for="item in characters.filter(entry => !entry.archived || entry.id === editor.bubble?.speakerId)" :key="item.id" :value="item.id">{{ libraryLabel(characters, item) }}</option>
       </select></label>
       <div class="field-grid">

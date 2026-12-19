@@ -5,6 +5,7 @@ import { makeAsset, projectStorage } from '../core/ProjectStorage'
 import { characterManager } from '../core/CharacterManager'
 import { sceneManager } from '../core/SceneManager'
 import { libraryLabel } from '../core/SharedLibrary'
+import { fillRememberedRoles, scriptRoleKey, setRememberedRole } from '../core/RoleBindings'
 import { useAssetPreviews } from '../core/previews'
 import { useMangaEditor } from '../stores/MangaEditor'
 import { characterPreciseReferences, preciseReferenceKinds, type Asset, type Character, type PreciseReference, type PreciseReferenceKind } from '../core/model'
@@ -17,6 +18,19 @@ const kind = ref<'characters' | 'scenes'>('characters')
 const selected = ref('')
 const importing = ref(false)
 const showArchived = ref(false)
+const bindingNotice = ref('')
+const projectBindings = computed(() => editor.project?.scriptRoleBindings ?? [])
+const bindableCharacters = computed(() => editor.project?.characters ?? [])
+function changeProjectBinding(role: string, id: string | null) {
+  editor.commit(draft => setRememberedRole(draft, role, id))
+  bindingNotice.value = id ? '已更换，未来导入生效。' : '已解除，现有页面未修改。'
+}
+function fillBindings() {
+  editor.commit(draft => {
+    const count = fillRememberedRoles(draft)
+    bindingNotice.value = count ? '已补齐 ' + count + ' 处角色或对白。' : '没有可补齐的角色或对白。'
+  })
+}
 const records = computed(() => editor.project?.[kind.value] ?? [])
 const visibleRecords = computed(() => records.value.filter(record => showArchived.value || !record.archived))
 const item = computed(() => visibleRecords.value.find(value => value.id === selected.value)
@@ -112,6 +126,25 @@ async function image(event: Event, type?: PreciseReferenceKind) {
     <button :aria-pressed="kind === 'scenes'" @click="kind = 'scenes'; selected = ''">场景库</button>
   </div>
   <p class="muted">本机项目共用资料。归档的条目仍可在已引用它的分镜中使用。</p>
+  <details v-if="kind === 'characters' && editor.project" class="inspector-section">
+    <summary>本项目脚本角色绑定（{{ projectBindings.length }}）</summary>
+    <p class="muted">这里只改变未来导入。现有页面可单独补齐，不覆盖手动例外或已绑定的角色。</p>
+    <p v-if="!projectBindings.length" class="muted">从分镜或对白选择角色时，勾选「本项目记住此绑定」。</p>
+    <div v-for="binding in projectBindings" :key="scriptRoleKey(binding.role)" class="button-row wrap">
+      <label class="field grow"><span>{{ binding.role }}</span>
+        <select :value="binding.characterId" :aria-label="'更换绑定 ' + binding.role"
+          @change="changeProjectBinding(binding.role, textValue($event))">
+          <option v-if="!bindableCharacters.some(item => item.id === binding.characterId)"
+            :value="binding.characterId" disabled>绑定已失效 · 请重新选择</option>
+          <option v-for="record in bindableCharacters.filter(item => !item.archived || item.id === binding.characterId)"
+            :key="record.id" :value="record.id">{{ libraryLabel(bindableCharacters, record) }}</option>
+        </select>
+      </label>
+      <button type="button" :aria-label="'解除绑定 ' + binding.role" @click="changeProjectBinding(binding.role, null)">解除</button>
+    </div>
+    <button v-if="projectBindings.length" type="button" @click="fillBindings">补齐已有页面未绑定的同名角色</button>
+    <p v-if="bindingNotice" class="muted" role="status">{{ bindingNotice }}</p>
+  </details>
   <div class="library-layout">
     <div class="entries">
       <button class="primary" @click="add"><PhPlus/>{{ kind === 'characters' ? '新建角色' : '新建场景' }}</button>

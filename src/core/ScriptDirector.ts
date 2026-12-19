@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { matchLibraryId } from './SharedLibrary'
+import { isPersonSpeaker, roleBindingFor, scriptRoleKey } from './RoleBindings'
 import { clone, newId, newPage, newPanel, type Page, type Panel, type Project } from './model'
 import { scriptShotSchema } from './Camera'
 import { bounds, clamp, layouts, layoutRows, mangaOrder, shapeIn, validQuad } from './PanelLayoutEngine'
@@ -43,7 +44,7 @@ const frame = z.union([rectangle, z.tuple([pair, pair, pair, pair])])
     const [left, top, right, bottom] = value as [number, number, number, number]
     return shapeIn({ x: left / 100, y: top / 100, width: (right - left) / 100, height: (bottom - top) / 100 })
   }).refine(validQuad, 'frame 必须为凸四边形，矩形须从左上到右下')
-const roleName = text.trim().min(1)
+const roleName = text.refine(value => !!value.trim(), '角色名不能为空')
 const role = z.union([roleName, z.object({
   role: roleName, id: actorId.optional(), at: pair.optional(), action: text.trim().optional(),
   expression: text.trim().optional(), detail: text.trim().optional(), outfit: text.trim().optional(),
@@ -68,7 +69,7 @@ const pageScript = z.object({
     panelId: z.string().optional(),
     frame, shot: scriptShotSchema, prompt: text.trim().min(1), negative: text.default(''),
     cast: z.array(role).max(22).default([]), space: spaceSchema.optional(),
-    say: z.array(z.tuple([text.trim().min(1), text.min(1)])).max(50).default([]),
+    say: z.array(z.tuple([roleName, text.min(1)])).max(50).default([]),
     sfx: soundEffects,
   })).min(1).max(60),
 })
@@ -122,8 +123,10 @@ function preparePage(spec: z.infer<typeof pageScript>, project: Project): Page {
       const part = typeof placement === 'string' ? { role: placement } : placement
       const [x, y] = part.at ?? [(index + 1) * 100 / (entry.cast.length + 1), 50]
       const spatialId = part.kind === 'object' ? undefined : part.id ??
-        (entry.space && [...entry.space.s, ...entry.space.w].some(point => point[0] === part.role) ? part.role : undefined)
-      return { role: part.role, kind: part.kind, spatialId, characterId: part.kind === 'object' ? null : matchLibraryId(project, 'characters', part.role),
+        (entry.space && [...entry.space.s, ...entry.space.w].some(point => point[0] === part.role.trim()) ? part.role.trim() : undefined)
+      const binding = part.kind !== 'object' && roleBindingFor(project, part.role)
+      return { role: part.role, kind: part.kind, spatialId, characterId: binding ? binding.id : null,
+        roleBindingSource: binding ? binding.source : undefined,
         action: spec.version >= 3 ? part.action ?? '' : part.action, useAppearance: part.useAppearance,
         positive: part.detail ?? '', negative: part.negative ?? '', outfit: part.outfit ?? '', expression: part.expression ?? '',
         center: { x: x / 100, y: y / 100 } }
@@ -137,8 +140,10 @@ function preparePage(spec: z.infer<typeof pageScript>, project: Project): Page {
     const width = box.width * 0.88 / Math.max(3, entry.say.length)
     panel.bubbles = entry.say.map(([speaker, wording], index) => {
       const item = newBubble(panel, page, 'plain')
+      const binding = isPersonSpeaker(panel, speaker) && roleBindingFor(project, speaker)
       Object.assign(item, {
-        speaker, speakerId: matchLibraryId(project, 'characters', speaker), text: wording, tailOn: false,
+        speaker, speakerId: binding ? binding.id : null, roleBindingSource: binding ? binding.source : undefined,
+        text: wording, tailOn: false,
         direction: 'vertical', color: colorFor(speaker), layer: index,
         area: { x: box.x + box.width * 0.94 - width * (index + 1),
           y: box.y + box.height * 0.06, width, height: box.height * 0.78 },
@@ -214,8 +219,6 @@ export function revisePageScript(input: unknown, project: Project, page: Page) {
   const seen = new Set<string>()
   const changed: number[] = []
   const redraw: number[] = []
-  const bindings = new Map(page.panels.flatMap(panel => panel.cast.flatMap(item =>
-    item.role && item.characterId ? [[item.role, item.characterId] as const] : [])))
 
   patches.forEach((edit, offset) => {
     const original = edit.panelId ? ordered.find(panel => panel.id === edit.panelId)
@@ -252,10 +255,13 @@ export function revisePageScript(input: unknown, project: Project, page: Page) {
     if (includes('shot')) Object.assign(panel.shot, patched.shot)
     if (includes('cast')) {
       panel.cast = draft.cast.map(item => {
-        const old = original.cast.find(role => role.kind !== 'object'
-          && (item.spatialId ? role.spatialId === item.spatialId : role.role === item.role))
-        return { ...item, spatialId: item.spatialId ?? old?.spatialId, characterId: item.kind === 'object' ? null
-          : (old?.characterId ?? bindings.get(item.role ?? '') ?? item.characterId) }
+        const peers = original.cast.filter(role => role.kind !== 'object'
+          && scriptRoleKey(role.role) === scriptRoleKey(item.role))
+        const old = (item.spatialId ? peers.find(role => role.spatialId === item.spatialId) : undefined)
+          ?? (peers.length === 1 ? peers[0] : undefined)
+        const binding = item.kind !== 'object' && roleBindingFor(project, item.role, old, page)
+        return { ...item, spatialId: item.spatialId ?? old?.spatialId,
+          characterId: binding ? binding.id : null, roleBindingSource: binding ? binding.source : undefined }
       })
       panel.generation.useCoordinates = draft.generation.useCoordinates
     }
@@ -270,10 +276,12 @@ export function revisePageScript(input: unknown, project: Project, page: Page) {
       const remaining = [...previous]
       const updated = draft.bubbles.filter(item => editedKind(item.kind)).map(item => {
         const index = remaining.findIndex(old => old.kind !== 'sfx' && item.kind !== 'sfx'
-          && old.text === item.text && (old.speaker || '旁白') === item.speaker)
-        if (index >= 0) return remaining.splice(index, 1)[0]!
-        if (item.speaker) item.speakerId = bindings.get(item.speaker) ?? item.speakerId
-        return item
+          && old.text === item.text && scriptRoleKey(old.speaker || '旁白') === scriptRoleKey(item.speaker))
+        const old = index >= 0 ? remaining.splice(index, 1)[0] : undefined
+        if (item.kind === 'sfx') return item
+        const binding = isPersonSpeaker(panel, item.speaker) && roleBindingFor(project, item.speaker, old, page)
+        return { ...(old ?? item), speaker: item.speaker, speakerId: binding ? binding.id : null,
+          roleBindingSource: binding ? binding.source : undefined }
       })
       panel.bubbles = [...panel.bubbles.filter(item => !editedKind(item.kind)), ...updated]
     }
@@ -328,15 +336,20 @@ export const scriptDirector: ScriptDirector = {
         panel.sceneId = matchLibraryId(project, 'scenes', entry.scene)
         if (!panel.sceneId && entry.scene) panel.shot.background ||= entry.scene
         panel.cast = entry.characters.map(name => {
-          const characterId = matchLibraryId(project, 'characters', name)
-          return { characterId, positive: characterId ? '' : name,
+          const binding = roleBindingFor(project, name)
+          return { role: name, characterId: binding.id, roleBindingSource: binding.source, positive: binding.id ? '' : name,
             negative: '', outfit: '', expression: '', center: { x: 0.5, y: 0.5 } }
         })
         panel.prompt = entry.prompt
         panel.negative = entry.negative
         for (const dialogue of entry.dialogues) {
           const bubble = newBubble(panel, page, dialogue.kind)
-          bubble.speakerId = matchLibraryId(project, 'characters', dialogue.speaker)
+          if (dialogue.kind !== 'sfx') {
+            const binding = roleBindingFor(project, dialogue.speaker)
+            bubble.speaker = dialogue.speaker
+            bubble.speakerId = binding.id
+            bubble.roleBindingSource = binding.source
+          }
           bubble.text = dialogue.text
           bubble.direction = dialogue.direction
           if (dialogue.box) bubble.area = dialogue.box

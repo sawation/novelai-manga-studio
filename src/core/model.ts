@@ -67,10 +67,14 @@ export const cropSchema = z.object({
 export const defaultCrop = (): z.infer<typeof cropSchema> => ({
   x: 0, y: 0, zoom: 1, rotation: 0, flipX: false, flipY: false, brightness: 1, contrast: 1, bleed: false,
 })
+// The selected library ID lives on the cast/speech entry; provenance controls
+// whether a later script revision may choose a new project default.
+const roleBindingSource = z.enum(['project', 'automatic', 'manual']).optional()
+const roleBindingSchema = z.object({ role: text.refine(value => !!value.trim()), characterId: id })
 export const bubbleKinds = ['dialogue', 'shout', 'thought', 'narration', 'sfx', 'plain'] as const
 export const bubbleSchema = z.object({
   id, area: rect, text, kind: z.enum(bubbleKinds), speakerId: id.nullable(),
-  speaker: text.optional(),
+  speaker: text.optional(), roleBindingSource,
   tail: point, tailOn: z.boolean(), size: z.number().min(6).max(180),
   font: z.enum(['sans', 'serif', 'mono']), direction: z.enum(['horizontal', 'vertical']),
   spacing: z.number().min(-2).max(20), leading: z.number().min(0.9).max(3),
@@ -80,7 +84,7 @@ export type Bubble = z.infer<typeof bubbleSchema>
 export const characterPlacement = z.object({
   characterId: id.nullable(), outfit: text, expression: text,
   role: text.optional(), spatialId: actorId.optional(), action: text.optional(), kind: z.enum(['person', 'object']).optional(),
-  useAppearance: z.boolean().optional(),
+  useAppearance: z.boolean().optional(), roleBindingSource,
   positive: text, negative: text, center: point,
 })
 export const preciseReferenceKinds = ['character', 'outfit'] as const
@@ -160,6 +164,7 @@ export const projectSchema = z.object({
   version: z.literal(1), id, name: text, style: text, createdAt: z.string(), updatedAt: z.string(),
   pages: z.array(pageSchema).min(1).max(300), characters: z.array(characterSchema), scenes: z.array(sceneSchema),
   templates: z.array(templateSchema), generationDefaults: generationDefaultsSchema.default(defaultProjectGeneration),
+  scriptRoleBindings: z.array(roleBindingSchema).optional(),
   libraryPreferences: z.object({ characters: z.array(id), scenes: z.array(id), stylePresets: z.array(id) }).optional(),
   styleNegative: text.default(''), stylePresets: z.array(stylePresetSchema).default([]), stylePresetId: id.nullable().default(null),
 })
